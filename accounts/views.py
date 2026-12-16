@@ -4,6 +4,8 @@ import re
 import os
 import logging
 import secrets
+import hashlib
+import hmac
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse
 from django.contrib.auth import authenticate, login, logout
@@ -72,16 +74,38 @@ def is_rate_limited(bucket_key, limit, window_seconds):
 
 RESET_OTP_SALT = 'squad_otp_reset_salt_v3'
 RESET_VERIFIED_SALT = 'squad_otp_verified_salt_v3'
+RESET_EMAIL_LINK_SALT = 'squad_email_link_salt_v1'
+
+
+def _compute_otp_hash(user_id, otp_code, nonce):
+    secret = (settings.SECRET_KEY or '').encode('utf-8')
+    msg = f"{user_id}:{str(otp_code).strip()}:{nonce}".encode('utf-8')
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
 
 def generate_signed_otp_token(user, otp_code):
+    nonce = secrets.token_hex(16)
     payload = {
         'user_id': user.id,
         'username': user.username,
         'email': user.email or '',
-        'otp_code': str(otp_code),
+        'nonce': nonce,
+        'otp_hash': _compute_otp_hash(user.id, otp_code, nonce),
         'created_at': int(time.time()),
     }
     return signing.dumps(payload, salt=RESET_OTP_SALT)
+
+
+def generate_email_reset_link_token(user):
+    payload = {
+        'user_id': user.id,
+        'username': user.username,
+        'email': user.email or '',
+        'nonce': secrets.token_hex(12),
+        'created_at': int(time.time()),
+    }
+    return signing.dumps(payload, salt=RESET_EMAIL_LINK_SALT)
+
 
 def verify_signed_otp_token(token_str, otp_entered, max_minutes=10):
     if not token_str or not isinstance(token_str, str):
@@ -91,8 +115,12 @@ def verify_signed_otp_token(token_str, otp_entered, max_minutes=10):
         user_id = payload.get('user_id')
         username = payload.get('username')
         email = payload.get('email')
-        expected_otp = payload.get('otp_code')
-        if not user_id or str(expected_otp).strip() != str(otp_entered).strip():
+        nonce = payload.get('nonce')
+        expected_hash = payload.get('otp_hash')
+        if not user_id or not nonce or not expected_hash:
+            return None
+        actual_hash = _compute_otp_hash(user_id, otp_entered, nonce)
+        if not hmac.compare_digest(expected_hash, actual_hash):
             return None
         user = None
         if user_id:
@@ -864,9 +892,10 @@ def api_forgot_password(request):
         db_token = uuid.uuid4().hex
 
     signed_token = generate_signed_otp_token(user, otp_code)
+    email_link_token = generate_email_reset_link_token(user)
 
-    # Build reset URL for web view
-    reset_url = request.build_absolute_uri(f"/accounts/reset-password/{signed_token}/")
+    # Build reset URL for email only (never returned in API response)
+    reset_url = request.build_absolute_uri(f"/accounts/reset-password/{email_link_token}/")
 
     profile = get_user_profile(user)
     user_display = profile.get_display_name() if profile else (user.first_name or user.username)
@@ -913,23 +942,28 @@ Team SNEAKER SQUAD
         </body>
         </html>
         """
-        try:
-            conn = get_connection(timeout=15, fail_silently=False)
-            reply_to = [settings.EMAIL_HOST_USER] if getattr(settings, 'EMAIL_HOST_USER', '') else None
-            email_msg = EmailMultiAlternatives(
-                subject=subject,
-                body=message,
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                to=[target_email],
-                reply_to=reply_to,
-                connection=conn,
-            )
-            email_msg.attach_alternative(html_message, "text/html")
-            sent_count = email_msg.send(fail_silently=False)
-            email_sent = bool(sent_count)
-        except Exception as e:
-            logger.error(f"Failed to send password reset email for user {user.id}: {e}")
+        backend_path = getattr(settings, 'EMAIL_BACKEND', '')
+        if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
+            logger.error("SMTP credentials (EMAIL_HOST_USER / EMAIL_HOST_PASSWORD) are not configured in this environment.")
             email_sent = False
+        else:
+            try:
+                conn = get_connection(timeout=15, fail_silently=False)
+                reply_to = [settings.EMAIL_HOST_USER] if getattr(settings, 'EMAIL_HOST_USER', '') else None
+                email_msg = EmailMultiAlternatives(
+                    subject=subject,
+                    body=message,
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    to=[target_email],
+                    reply_to=reply_to,
+                    connection=conn,
+                )
+                email_msg.attach_alternative(html_message, "text/html")
+                sent_count = email_msg.send(fail_silently=False)
+                email_sent = bool(sent_count)
+            except Exception as e:
+                logger.error(f"Failed to send password reset email for user {user.id}: {e}")
+                email_sent = False
 
     # Mask target email for user privacy (e.g. ch***13@gmail.com)
     masked_email = target_email or ''
@@ -1872,9 +1906,9 @@ def reset_password_page_view(request, token):
         profile = get_user_profile(token_obj.user)
         user_name = profile.get_display_name() if profile else (token_obj.user.first_name or token_obj.user.username)
     else:
-        # Also support signed OTP email link tokens cleanly
+        # Also support signed email reset link tokens cleanly (separate salt from OTP challenge token)
         try:
-            payload = signing.loads(token, salt=RESET_OTP_SALT, max_age=600)
+            payload = signing.loads(token, salt=RESET_EMAIL_LINK_SALT, max_age=600)
             uid = payload.get('user_id')
             user_obj = User.objects.filter(id=uid, is_active=True).first() if uid else None
             if user_obj:

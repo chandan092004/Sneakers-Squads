@@ -211,6 +211,16 @@ class SneakerSquadFullStackTests(TestCase):
         self.assertEqual(req_resp.status_code, 200)
         token_obj = PasswordResetToken.objects.filter(user=self.user, is_used=False).latest('created_at')
 
+        # Signed OTP challenge token must never expose plaintext OTP in base64 payload or unlock reset-password URL
+        import base64
+        b64_part = req_resp.json()['token'].split(':', 1)[0]
+        padded = b64_part + '=' * (-len(b64_part) % 4)
+        decoded_json = base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8')
+        self.assertNotIn(token_obj.otp_code, decoded_json)
+        self.assertIn('otp_hash', decoded_json)
+        link_bypass = self.client.get(f"/accounts/reset-password/{req_resp.json()['token']}/")
+        self.assertContains(link_bypass, 'Link Expired', status_code=200)
+
         # Cross-account verification without matching identifier/token must fail
         cross_resp = self.client.post(
             '/accounts/api/verify-otp/',
