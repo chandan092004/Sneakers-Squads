@@ -26,18 +26,27 @@
     return now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
-  // Lightweight markdown-to-HTML parser for bot replies
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // Lightweight markdown-to-HTML parser for bot replies (XSS-safe)
   function parseMarkdown(text) {
     if (!text) return '';
-    let parsed = text
+    let parsed = escapeHtml(text)
       // Bold
       .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
       // Italic
       .replace(/\*(.*?)\*/g, '<em>$1</em>')
       // Inline Code
       .replace(/`(.*?)`/g, '<code>$1</code>')
-      // Links [text](url)
-      .replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2">$1</a>')
+      // Links [text](url) - allow relative or https/http only
+      .replace(/\[(.*?)\]\(((?:\/|https?:\/\/)[^)\s]+)\)/g, '<a href="$2">$1</a>')
       // Markdown Tables
       .replace(/\|(.+)\|/g, function(match) {
         if (match.includes('---')) return '';
@@ -137,14 +146,14 @@
       let productsHTML = '';
       if (products && products.length > 0) {
         const cards = products.map(p => `
-          <a href="${p.url}" class="chat-product-card" target="_blank">
-            <img src="${p.image}" alt="${p.name}" class="chat-prod-thumb" onerror="this.src='/static/img/shoe-1.jpg'">
+          <a href="${escapeHtml(p.url)}" class="chat-product-card" target="_blank">
+            <img src="${escapeHtml(p.image || '/static/img/shoe-1.jpg')}" alt="${escapeHtml(p.name)}" class="chat-prod-thumb" onerror="this.src='/static/img/shoe-1.jpg'">
             <div class="chat-prod-info">
-              <div class="chat-prod-title">${p.name}</div>
+              <div class="chat-prod-title">${escapeHtml(p.name)}</div>
               <div class="chat-prod-meta">
-                <span class="chat-prod-price">₹${p.price.toLocaleString('en-IN')}</span>
-                <span class="chat-prod-rating"><i class="fa-solid fa-star"></i> ${p.rating}</span>
-                <span style="color:#94a3b8;">${p.brand}</span>
+                <span class="chat-prod-price">₹${Number(p.price || 0).toLocaleString('en-IN')}</span>
+                <span class="chat-prod-rating"><i class="fa-solid fa-star"></i> ${escapeHtml(p.rating)}</span>
+                <span style="color:#94a3b8;">${escapeHtml(p.brand)}</span>
               </div>
             </div>
             <i class="fa-solid fa-angle-right" style="color:var(--primary); font-size:0.8rem;"></i>
@@ -156,7 +165,7 @@
       let quickRepliesHTML = '';
       if (quickReplies && quickReplies.length > 0) {
         const pills = quickReplies.map(q => `
-          <button type="button" class="chat-action-btn" data-query="${q.query}">${q.label}</button>
+          <button type="button" class="chat-action-btn" data-query="${escapeHtml(q.query)}">${escapeHtml(q.label)}</button>
         `).join('');
         quickRepliesHTML = `<div class="chat-inline-actions">${pills}</div>`;
       }
@@ -194,8 +203,8 @@
     async function sendMessage(text) {
       if (!text || !text.trim()) return;
 
-      // 1. Render User Message
-      appendMessage('user', text.trim());
+      // 1. Render User Message (escaped for XSS safety)
+      appendMessage('user', escapeHtml(text.trim()));
 
       // 2. Show Typing Dots
       showTyping();
@@ -204,8 +213,8 @@
         const csrftoken = getCookie('csrftoken') || '';
         const path = window.location.pathname.toLowerCase();
         let pageCtx = null;
-        if (path.includes('man') || path.includes('men')) pageCtx = 'man';
-        else if (path.includes('woman') || path.includes('women')) pageCtx = 'woman';
+        if (/(^|\/)(woman|women)(\/|$)/.test(path)) pageCtx = 'woman';
+        else if (/(^|\/)(man|men)(\/|$)/.test(path)) pageCtx = 'man';
         else if (path.includes('accessor')) pageCtx = 'accessory';
 
         const res = await fetch('/chatbot/api/', {

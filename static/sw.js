@@ -4,17 +4,20 @@
  * and preserves live dynamic user authentication state on mobile.
  */
 
-const CACHE_NAME = 'sneaker-squad-pwa-v7.0';
+const CACHE_NAME = 'sneaker-squad-pwa-v8.0';
 const STATIC_ASSETS = [
   '/static/css/style.css',
   '/static/css/landing.css',
+  '/static/css/men.css',
+  '/static/css/women.css',
+  '/static/css/accessories.css',
+  '/static/css/about.css',
   '/static/css/product.css',
-  '/static/css/auth.css',
-  '/static/css/dashboard.css',
+  '/static/css/chatbot.css',
   '/static/js/products-data.js',
   '/static/js/script.js',
-  '/static/js/cart.js',
   '/static/js/auth-drawer.js',
+  '/static/js/chatbot.js',
   '/static/img/pwa-icon-192.png',
   '/static/img/pwa-icon-512.png',
   '/static/manifest.json'

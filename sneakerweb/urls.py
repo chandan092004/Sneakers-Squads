@@ -64,7 +64,9 @@ urlpatterns = [
     path('order/<str:order_id>/invoice/', account_views.invoice_view, name='root_order_invoice'),
     path('order/<str:order_id>/invoice', account_views.invoice_view),
     
-    # Checkout & Payment APIs
+    # Checkout, Coupon, Newsletter & Payment APIs
+    path('api/coupon/validate/', account_views.api_validate_coupon, name='root_api_validate_coupon'),
+    path('api/newsletter/subscribe/', account_views.api_newsletter_subscribe, name='root_api_newsletter_subscribe'),
     path('api/checkout/', account_views.api_checkout, name='root_api_checkout'),
     path('api/payment/create-order/', account_views.api_create_razorpay_order, name='root_api_create_razorpay_order'),
     path('api/payment/verify/', account_views.api_verify_payment, name='root_api_verify_payment'),

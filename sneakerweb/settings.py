@@ -41,12 +41,29 @@ if env_file.exists():
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-hu!4ah57vnofvsf46os0ceere(dgjlg(8s(c!h@)t*e(b4#g&m'
+SECRET_KEY = (
+    os.environ.get('DJANGO_SECRET_KEY')
+    or os.environ.get('SECRET_KEY')
+    or 'dev-only-sneaker-squad-local-key-set-env-in-prod'
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DEBUG', 'True').lower() in ('true', '1', 'yes')
 
-ALLOWED_HOSTS = ['*']
+_env_hosts = os.environ.get('ALLOWED_HOSTS', '').strip()
+if _env_hosts:
+    ALLOWED_HOSTS = [h.strip() for h in _env_hosts.split(',') if h.strip()]
+elif DEBUG:
+    ALLOWED_HOSTS = ['127.0.0.1', 'localhost', '.vercel.app', '*']
+else:
+    ALLOWED_HOSTS = ['sneakerssquads.vercel.app', '.vercel.app', '127.0.0.1', 'localhost']
+
+CSRF_TRUSTED_ORIGINS = [
+    'https://sneakerssquads.vercel.app',
+    'https://*.vercel.app',
+    'http://127.0.0.1:8000',
+    'http://localhost:8000',
+]
 
 
 # Application definition
@@ -189,18 +206,20 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
-# Email Configuration (Reads from .env or environment)
+# Email Configuration (Strictly read from .env or environment — never hardcode secrets)
 EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
 EMAIL_PORT = int(os.environ.get('EMAIL_PORT', 587))
 EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() in ('true', '1', 'yes')
-EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', 'ck1732471@gmail.com').strip()
-# Google App Passwords often have spaces like 'abcd efgh ijkl mnop'; remove them automatically
-EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', 'pghmbsddiefclqkz').strip().replace(' ', '')
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '').strip()
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '').strip().replace(' ', '')
 DEFAULT_FROM_EMAIL = os.environ.get(
     'DEFAULT_FROM_EMAIL',
     f'SNEAKER SQUAD <{EMAIL_HOST_USER}>' if EMAIL_HOST_USER else 'SNEAKER SQUAD <noreply@sneakersquad.com>'
 )
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
+    EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+else:
+    EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 
 
 # Permanent Persistent Login Sessions (10 years duration - Never logout unless user clicks sign out)
@@ -211,21 +230,55 @@ SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 SESSION_SAVE_EVERY_REQUEST = True  # Automatically refreshes session expiry on every single request
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
-SESSION_COOKIE_SECURE = False  # Allows HTTP login over local Wi-Fi IP from mobile/tablet
+SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_HTTPONLY = False
 CSRF_COOKIE_SAMESITE = 'Lax'
-CSRF_COOKIE_SECURE = False
+CSRF_COOKIE_SECURE = not DEBUG
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'same-origin'
+X_FRAME_OPTIONS = 'SAMEORIGIN'
 
-# Razorpay Payment Gateway Configuration
-RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', 'rzp_test_squadsneakers')
-RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', 'test_secret_squad2026')
+# Razorpay Payment Gateway Configuration (Read strictly from environment)
+RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', '').strip()
+RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', '').strip()
+RAZORPAY_ALLOW_TEST_SIMULATOR = os.environ.get(
+    'RAZORPAY_ALLOW_TEST_SIMULATOR',
+    'True' if DEBUG else 'False'
+).lower() in ('true', '1', 'yes')
 
 # Authentication Redirect URL
 LOGIN_URL = '/'
 
 # Default Primary Key Field Type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Structured Logging (never logs sensitive tokens, OTPs, or passwords)
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'standard': {
+            'format': '[{levelname}] {asctime} {name}: {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'standard',
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': 'WARNING',
+    },
+    'loggers': {
+        'accounts': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'chatbot': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'sneakerweb': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+    },
+}
 
 
 

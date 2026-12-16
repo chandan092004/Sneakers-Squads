@@ -87,8 +87,8 @@
           const sec = isHttps ? '; Secure' : '';
           document.cookie = 'squad_auth_token=' + encodeURIComponent(token) + '; path=/; max-age=' + maxAge + '; expires=' + exp + '; SameSite=Lax' + sec;
 
-          // Call user-state API to re-establish server session
-          const res = await fetch('/accounts/api/user-state/?auth_token=' + encodeURIComponent(token), {
+          // Call user-state API to re-establish server session via secure header & cookie
+          const res = await fetch('/accounts/api/user-state/', {
             credentials: 'include',
             headers: { 'X-Squad-Auth-Token': token }
           });

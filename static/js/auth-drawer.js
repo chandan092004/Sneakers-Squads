@@ -899,9 +899,11 @@
         currentUser = null;
         currentWishlist = [];
         currentAuthToken = '';
+        window.SQUAD_SAVED_ADDRESSES = [];
         localStorage.removeItem('sneaker_squad_user');
         localStorage.removeItem('sneaker_squad_wishlist');
         localStorage.removeItem('sneaker_squad_auth_token');
+        localStorage.removeItem('sneaker_squad_cart');
         if (window.DJANGO_USER) {
           window.DJANGO_USER.isAuthenticated = false;
           window.DJANGO_USER.username = '';
@@ -1120,7 +1122,7 @@
       if (storedToken) {
         headers['X-Squad-Auth-Token'] = storedToken;
       }
-      const url = '/accounts/api/user-state/?_t=' + Date.now() + (storedToken ? '&auth_token=' + encodeURIComponent(storedToken) : '');
+      const url = '/accounts/api/user-state/?_t=' + Date.now();
       const res = await fetch(url, {
         method: 'GET',
         credentials: 'include',
@@ -1131,6 +1133,7 @@
       if (data.isAuthenticated && data.user) {
         currentUser = data.user;
         currentWishlist = data.wishlist || [];
+        window.SQUAD_SAVED_ADDRESSES = data.addresses || [];
         if (data.token) {
           currentAuthToken = data.token;
           localStorage.setItem('sneaker_squad_auth_token', data.token);
@@ -1149,9 +1152,11 @@
         currentUser = null;
         currentWishlist = [];
         currentAuthToken = '';
+        window.SQUAD_SAVED_ADDRESSES = [];
         localStorage.removeItem('sneaker_squad_user');
         localStorage.removeItem('sneaker_squad_wishlist');
         localStorage.removeItem('sneaker_squad_auth_token');
+        localStorage.removeItem('sneaker_squad_cart');
         if (window.DJANGO_USER) {
           window.DJANGO_USER.isAuthenticated = false;
           window.DJANGO_USER.username = '';

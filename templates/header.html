@@ -53,9 +53,9 @@
     return false;
   };
 
-  // Early Global Toast Notification Helper
+  // Early Global Toast Notification Helper (XSS-safe)
   window.showToast = function(message, iconClass) {
-    iconClass = iconClass || 'fa-circle-check';
+    iconClass = (iconClass || 'fa-circle-check').replace(/[^a-zA-Z0-9_-]/g, '');
     var container = document.querySelector('.toast-container');
     if (!container) {
       container = document.createElement('div');
@@ -64,7 +64,12 @@
     }
     var toast = document.createElement('div');
     toast.className = 'toast';
-    toast.innerHTML = '<i class="fa-solid ' + iconClass + '"></i><span>' + message + '</span>';
+    var iconEl = document.createElement('i');
+    iconEl.className = 'fa-solid ' + iconClass;
+    var spanEl = document.createElement('span');
+    spanEl.textContent = String(message || '');
+    toast.appendChild(iconEl);
+    toast.appendChild(spanEl);
     container.appendChild(toast);
     requestAnimationFrame(function() { toast.classList.add('show'); });
     setTimeout(function() {

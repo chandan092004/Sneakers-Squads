@@ -14,8 +14,6 @@
   
   <!-- CSS Stylesheets -->
   <link rel="stylesheet" href="{% static 'css/style.css' %}">
-  <link rel="stylesheet" href="../static/css/style.css">
-  <link rel="stylesheet" href="/static/css/style.css">
 
   <style>
     .dashboard-hero {
@@ -730,10 +728,13 @@
               <h3 class="wishlist-card-title">{{ item.product_name|default:item.product_id }}</h3>
               <div class="wishlist-card-price">₹{{ item.product_price|floatformat:0 }}</div>
               <div class="wishlist-card-btn-row">
-                <a href="/product?id={{ item.product_id }}" class="btn-wish-buy">
-                  <i class="fa-solid fa-eye"></i> View Shoe
+                <button type="button" class="btn-wish-buy" onclick="moveWishlistToCart('{{ item.product_id|escapejs }}', '{{ item.product_name|default:item.product_id|escapejs }}', {{ item.product_price|default:0 }}, '{{ item.product_image|default:'/static/img/shoe-1.jpg'|escapejs }}')" title="Move to Shopping Bag">
+                  <i class="fa-solid fa-cart-plus"></i> Move to Bag
+                </button>
+                <a href="/product-detail?id={{ item.product_id }}" class="btn-wish-remove" style="color:#38bdf8; display:inline-flex; align-items:center;" title="View Details">
+                  <i class="fa-solid fa-eye"></i>
                 </a>
-                <button type="button" class="btn-wish-remove" onclick="removeWishlistItem('{{ item.product_id }}')" title="Remove from wishlist">
+                <button type="button" class="btn-wish-remove" onclick="removeWishlistItem('{{ item.product_id|escapejs }}')" title="Remove from wishlist">
                   <i class="fa-solid fa-trash"></i>
                 </button>
               </div>
@@ -1267,7 +1268,11 @@
       try {
         const res = await fetch('/accounts/api/forgot-password/', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRFToken': getCookie('csrftoken') || ''
+          },
           body: JSON.stringify({ email: userEmail, identifier: userEmail })
         });
         const data = await res.json();
@@ -1343,7 +1348,11 @@
         try {
           const res = await fetch('/accounts/api/verify-otp/', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRFToken': getCookie('csrftoken') || ''
+            },
             body: JSON.stringify({ email: email, token: token, otp: otpCode })
           });
           const data = await res.json();
@@ -1408,7 +1417,11 @@
         try {
           const res = await fetch('/accounts/api/reset-password/submit/', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRFToken': getCookie('csrftoken') || ''
+            },
             body: JSON.stringify({
               token: token,
               new_password: newPass,
@@ -1501,6 +1514,21 @@
         if (itemEl) itemEl.remove();
         document.getElementById('dash-wish-count').textContent = data.wishlistCount;
       }
+    }
+
+    async function moveWishlistToCart(productId, name, price, image) {
+      if (typeof window.addToCart === 'function') {
+        window.addToCart({
+          id: productId,
+          productId: productId,
+          name: name,
+          title: name,
+          price: Number(price) || 0,
+          image: image,
+          size: 'UK 8'
+        });
+      }
+      await removeWishlistItem(productId);
     }
 
     async function cancelOrder(orderId) {

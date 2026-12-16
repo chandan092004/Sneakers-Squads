@@ -13,6 +13,7 @@ Final-Year CS Project Architecture:
 
 import re
 import difflib
+import logging
 try:
     import pandas as pd
 except ImportError:
@@ -21,6 +22,175 @@ from django.db.models import Q
 from accounts.models import Product, Order, WishlistItem
 from .models import Offer
 
+logger = logging.getLogger(__name__)
+
+
+# ==============================================================================
+# 0. LIGHTWEIGHT DATAFRAME FALLBACK (Only used when pandas is not installed)
+# ==============================================================================
+
+class _MiniStrAccessor:
+    def __init__(self, values):
+        self._values = values
+
+    def lower(self):
+        return _MiniSeries([str(v).lower() if v is not None else '' for v in self._values])
+
+    def contains(self, pat, regex=True, na=False):
+        if pat is None:
+            return _MiniSeries([na for _ in self._values])
+        res = []
+        if regex:
+            try:
+                rx = re.compile(str(pat), re.IGNORECASE)
+            except re.error:
+                rx = None
+            for v in self._values:
+                if v is None:
+                    res.append(na)
+                elif rx:
+                    res.append(bool(rx.search(str(v))))
+                else:
+                    res.append(str(pat).lower() in str(v).lower())
+        else:
+            needle = str(pat).lower()
+            for v in self._values:
+                if v is None:
+                    res.append(na)
+                else:
+                    res.append(needle in str(v).lower())
+        return _MiniSeries(res)
+
+
+class _MiniSeries:
+    def __init__(self, values):
+        self._values = list(values)
+
+    @property
+    def str(self):
+        return _MiniStrAccessor(self._values)
+
+    def astype(self, _tp):
+        return _MiniSeries([str(v) for v in self._values])
+
+    def tolist(self):
+        return list(self._values)
+
+    def isin(self, choices):
+        choice_set = set(choices)
+        return _MiniSeries([v in choice_set for v in self._values])
+
+    def clip(self, lower=None):
+        if lower is None:
+            return _MiniSeries(self._values)
+        return _MiniSeries([max(lower, v) for v in self._values])
+
+    def __invert__(self):
+        return _MiniSeries([not bool(v) for v in self._values])
+
+    def __and__(self, other):
+        return _MiniSeries([bool(a) and bool(b) for a, b in zip(self._values, other._values)])
+
+    def __or__(self, other):
+        return _MiniSeries([bool(a) or bool(b) for a, b in zip(self._values, other._values)])
+
+    def __eq__(self, val):
+        return _MiniSeries([v == val for v in self._values])
+
+    def __le__(self, val):
+        return _MiniSeries([v <= val for v in self._values])
+
+    def __ge__(self, val):
+        return _MiniSeries([v >= val for v in self._values])
+
+    def __mul__(self, other):
+        if isinstance(other, _MiniSeries):
+            return _MiniSeries([a * b for a, b in zip(self._values, other._values)])
+        return _MiniSeries([a * other for a in self._values])
+
+    def __add__(self, val):
+        if isinstance(val, _MiniSeries):
+            return _MiniSeries([a + b for a, b in zip(self._values, val._values)])
+        return _MiniSeries([a + val for a in self._values])
+
+    def __truediv__(self, val):
+        if isinstance(val, _MiniSeries):
+            return _MiniSeries([a / b if b else 0 for a, b in zip(self._values, val._values)])
+        return _MiniSeries([a / val if val else 0 for a in self._values])
+
+
+class _MiniIloc:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __getitem__(self, idx):
+        return self._rows[idx]
+
+
+class _MiniDataFrame:
+    def __init__(self, data=None, columns=None):
+        self._rows = [dict(r) for r in (data or [])]
+        if columns:
+            self.columns = list(columns)
+        elif self._rows:
+            self.columns = list(self._rows[0].keys())
+        else:
+            self.columns = []
+
+    @property
+    def empty(self):
+        return len(self._rows) == 0
+
+    @property
+    def iloc(self):
+        return _MiniIloc(self._rows)
+
+    def __len__(self):
+        return len(self._rows)
+
+    def copy(self):
+        return _MiniDataFrame([dict(r) for r in self._rows], columns=self.columns)
+
+    def __getitem__(self, key):
+        if isinstance(key, _MiniSeries):
+            filtered = [dict(r) for r, keep in zip(self._rows, key._values) if keep]
+            return _MiniDataFrame(filtered, columns=self.columns)
+        return _MiniSeries([r.get(key) for r in self._rows])
+
+    def __setitem__(self, key, series):
+        vals = series._values if isinstance(series, _MiniSeries) else list(series)
+        for row, v in zip(self._rows, vals):
+            row[key] = v
+        if key not in self.columns:
+            self.columns.append(key)
+
+    def sort_values(self, by, ascending=True):
+        cols = [by] if isinstance(by, str) else list(by)
+        asc_list = [ascending] * len(cols) if isinstance(ascending, bool) else list(ascending)
+        sorted_rows = [dict(r) for r in self._rows]
+        for col, asc in reversed(list(zip(cols, asc_list))):
+            sorted_rows.sort(key=lambda r: (r.get(col) is None, r.get(col)), reverse=not asc)
+        return _MiniDataFrame(sorted_rows, columns=self.columns)
+
+    def head(self, n=5):
+        return _MiniDataFrame(self._rows[:n], columns=self.columns)
+
+    def tail(self, n=5):
+        return _MiniDataFrame(self._rows[-n:] if n > 0 else [], columns=self.columns)
+
+    def iterrows(self):
+        for idx, row in enumerate(self._rows):
+            yield idx, row
+
+    def apply(self, func, axis=1):
+        return _MiniSeries([func(r) for r in self._rows])
+
+
+def _make_df(data=None, columns=None):
+    if pd is not None:
+        return pd.DataFrame(data, columns=columns) if data is None or not data else pd.DataFrame(data)
+    return _MiniDataFrame(data=data, columns=columns)
+
 
 # ==============================================================================
 # 1. DATA LOADER FUNCTIONS (Django ORM -> pandas DataFrames)
@@ -28,19 +198,21 @@ from .models import Offer
 
 def get_df():
     """
-    Loads active in-stock products into a pandas DataFrame.
-    Adds lowercase helper columns for fast case-insensitive filtering.
-    Handles empty database gracefully without crashing.
+    Loads active in-stock products into a pandas DataFrame (or compatible fallback).
+    Uses select_related/prefetch_related to avoid N+1 queries and handles empty DB gracefully.
     """
     columns = [
         'id', 'name', 'brand', 'price', 'color', 'size',
         'category', 'gender', 'stock', 'sales', 'rating', 'main_image', 'description'
     ]
     try:
-        products = Product.objects.filter(is_active=True, is_in_stock=True)
+        products = Product.objects.filter(
+            is_active=True,
+            is_in_stock=True,
+            stock_quantity__gt=0
+        ).select_related('category', 'subcategory').prefetch_related('product_images')
         data = []
         for p in products:
-            # Extract color hints from name, tag, or description
             full_text = f"{p.name} {p.tag} {p.description or ''}".lower()
             detected_colors = []
             for c in ['black', 'white', 'red', 'blue', 'green', 'pink', 'silver', 'cream', 'orange', 'purple', 'grey', 'yellow', 'brown']:
@@ -55,19 +227,19 @@ def get_df():
                 'price': float(p.price),
                 'color': color_str,
                 'size': p.size or p.sizes_list or 'UK 6, UK 7, UK 8, UK 9, UK 10, UK 11',
-                'category': (p.category.slug if hasattr(p.category, 'slug') else str(p.category or 'sneaker')).lower(),
+                'category': (p.category.slug if p.category else 'sneaker').lower(),
                 'gender': str(p.gender or 'men').lower(),
                 'stock': p.stock_quantity,
-                'sales': p.reviews_count or 0,  # Proxy for popularity/sales
+                'sales': p.reviews_count or 0,
                 'rating': float(p.rating or 4.5),
-                'main_image': p.image_url or p.image or p.main_image or '/static/img/shoe-1.jpg',
+                'main_image': p.primary_image_url,
                 'description': p.description or ''
             })
 
         if not data:
-            return pd.DataFrame(columns=columns)
+            return _make_df(columns=columns)
 
-        df = pd.DataFrame(data)
+        df = _make_df(data)
 
         # Pre-compute lowercase helper columns for fast regex & string matching
         df['name_lower'] = df['name'].str.lower()
@@ -79,8 +251,8 @@ def get_df():
         return df
 
     except Exception as e:
-        print(f"[Chatbot Engine] Error loading products DataFrame: {e}")
-        return pd.DataFrame(columns=columns)
+        logger.error(f"[Chatbot Engine] Error loading products DataFrame: {e}")
+        return _make_df(columns=columns)
 
 
 def get_orders_df(user):
@@ -89,12 +261,15 @@ def get_orders_df(user):
     """
     columns = ['order_id', 'status', 'created_at', 'expected_delivery', 'total_amount', 'courier_partner', 'tracking_number', 'items_summary']
     if not user or not user.is_authenticated:
-        return pd.DataFrame(columns=columns)
+        return _make_df(columns=columns)
 
     try:
-        user_orders = Order.objects.filter(
-            Q(user=user) | Q(email__iexact=user.email)
-        ).prefetch_related('items').order_by('-created_at')
+        if user.email:
+            user_orders = Order.objects.filter(
+                Q(user=user) | Q(email__iexact=user.email)
+            ).prefetch_related('items').distinct().order_by('-created_at')
+        else:
+            user_orders = Order.objects.filter(user=user).prefetch_related('items').order_by('-created_at')
 
         data = []
         for o in user_orders:
@@ -111,12 +286,12 @@ def get_orders_df(user):
             })
 
         if not data:
-            return pd.DataFrame(columns=columns)
-        return pd.DataFrame(data)
+            return _make_df(columns=columns)
+        return _make_df(data)
 
     except Exception as e:
-        print(f"[Chatbot Engine] Error loading orders DataFrame: {e}")
-        return pd.DataFrame(columns=columns)
+        logger.error(f"[Chatbot Engine] Error loading orders DataFrame: {e}")
+        return _make_df(columns=columns)
 
 
 def get_offers_df():
@@ -141,10 +316,10 @@ def get_offers_df():
                 {'code': 'FIRST10', 'description': '10% instant off on your first order', 'discount_percent': 10, 'active': True},
                 {'code': 'FREESHIP', 'description': 'Free express shipping on all orders over ₹2,999', 'discount_percent': 0, 'active': True}
             ]
-        return pd.DataFrame(data)
+        return _make_df(data)
     except Exception as e:
-        print(f"[Chatbot Engine] Error loading offers DataFrame: {e}")
-        return pd.DataFrame(columns=columns)
+        logger.error(f"[Chatbot Engine] Error loading offers DataFrame: {e}")
+        return _make_df(columns=columns)
 
 
 # ==============================================================================
@@ -290,8 +465,8 @@ def detect_intent(message):
     if re.search(greeting_pattern, msg):
         return 'greeting'
 
-    # 10. PRODUCT SEARCH (Brands, Colors, Prices, Keywords)
-    search_keywords = r'\b(shoe|shoes|sneaker|sneakers|kicks|joota|joote|juta|daam|rate|keemat|price|nike|jordan|adidas|puma|asics|balenciaga|converse|new\s*balance|under|below|sasta|saste|cheapest|upto|above|dikhao|available|stock|size|white|black|red|blue|green|pink)\b'
+    # 10. PRODUCT SEARCH (Brands, Colors, Prices, Accessory & Product Keywords)
+    search_keywords = r'\b(shoe|shoes|sneaker|sneakers|kicks|joota|joote|juta|daam|rate|keemat|price|nike|jordan|adidas|puma|asics|balenciaga|converse|new\s*balance|under|below|sasta|saste|cheapest|upto|above|dikhao|available|stock|size|white|black|red|blue|green|pink|accessory|accessories|clean|cleaning|kit|spray|lace|laces|crease|protector|levitating|magnetic|deodorizer|freshener|display)\b'
     if re.search(search_keywords, msg):
         return 'product_search'
 
@@ -374,15 +549,14 @@ def extract_entities(message):
                 entities['color'] = 'grey' if matched_c == 'gray' else matched_c
                 break
 
-    # Size extraction (e.g. "size 8", "uk 9", "size 10")
+    # Size extraction (e.g. "size 8", "uk 9", "8 number")
     size_match = re.search(r'\b(?:size|uk)\s*([6-9]|1[0-2])\b', msg)
     if size_match:
         entities['size'] = f"UK {size_match.group(1)}"
     else:
-        # Standalone number matching sneaker sizes
-        stand_match = re.search(r'\b([6-9]|1[0-2])\s*(?:no|number)?\b', msg)
-        if stand_match and ('under' not in msg and 'below' not in msg and 'rs' not in msg and '₹' not in msg):
-            # Only consider as size if it's not a price
+        # Standalone number only when explicitly followed by number/no/size indicator
+        stand_match = re.search(r'\b([6-9]|1[0-2])\s*(?:no|number|size)\b', msg)
+        if stand_match:
             entities['size'] = f"UK {stand_match.group(1)}"
 
     # Price extraction
@@ -405,6 +579,11 @@ def extract_entities(message):
     # Case D: "Cheapest" / "Sasta" / Hinglish Slang
     if re.search(r'\b(cheapest|sasta|saste|sabse\s*sasta|low\s*price|lowest\s*price|kam\s*daam|kam\s*rate|kam\s*paisa|kam\s*budget|saste\s*me|paisa\s*kam|budget\s*me)\b', msg):
         entities['cheapest'] = True
+
+    # Case E: Product / Accessory descriptive keyword fallback
+    stop_words = {'shoe', 'shoes', 'sneaker', 'sneakers', 'kicks', 'show', 'dikhao', 'under', 'below', 'above', 'price', 'best', 'for', 'the', 'and', 'with', 'in', 'me', 'hai', 'ka', 'ke', 'ki', 'accessory', 'accessories'}
+    kw_tokens = [w for w in re.findall(r'[a-z]{3,}', msg) if w not in stop_words and w != entities.get('brand') and w != entities.get('color')]
+    entities['keywords'] = kw_tokens[:4]
 
     return entities
 
@@ -448,6 +627,17 @@ def search_products(df, entities):
     # 5. Filter by Min Price
     if entities.get('min_price') is not None:
         filtered_df = filtered_df[filtered_df['price'] >= entities['min_price']]
+
+    # 5b. Descriptive Keyword Matching (e.g. cleaning, spray, laces, levitating)
+    keywords = entities.get('keywords') or []
+    if keywords and not entities.get('brand'):
+        kw_pat = '|'.join(re.escape(k) for k in keywords)
+        kw_df = filtered_df[
+            filtered_df['name_lower'].str.contains(kw_pat, regex=True, na=False) |
+            filtered_df['description'].str.lower().str.contains(kw_pat, regex=True, na=False)
+        ]
+        if not kw_df.empty:
+            filtered_df = kw_df
 
     # If strict filtering returned nothing, relax filters slightly for beginner-friendly UX
     if filtered_df.empty:
@@ -803,9 +993,15 @@ def get_vfm_deals(df, message):
     vfm_df = df.copy()
     entities = extract_entities(message)
     if entities.get('max_price'):
-        vfm_df = vfm_df[vfm_df['price'] <= entities['max_price']]
+        budget_df = vfm_df[vfm_df['price'] <= entities['max_price']]
+        if not budget_df.empty:
+            vfm_df = budget_df
 
-    vfm_df['vfm_score'] = (vfm_df['rating'] * (vfm_df['sales'] + 15)) / (vfm_df['price'] / 1000.0)
+    if vfm_df.empty:
+        return "Filhal koi VFM deals available nahi hain.", []
+
+    safe_price_k = (vfm_df['price'].clip(lower=1.0)) / 1000.0
+    vfm_df['vfm_score'] = (vfm_df['rating'] * (vfm_df['sales'] + 15)) / safe_price_k
     top_vfm = vfm_df.sort_values(by='vfm_score', ascending=False).head(3)
 
     prods = [{
@@ -849,6 +1045,8 @@ def get_similar_sneakers(df, message):
             ref_match = df[df['name_lower'] == matches[0]]
 
     if ref_match.empty:
+        if clean:
+            return f"Mujhe '{clean}' se exact match nahi mila, kripya koi valid sneaker naam batayein (jaise: *'Similar to Air Jordan 1'*).", []
         ref_shoe = df.iloc[0]
     else:
         ref_shoe = ref_match.iloc[0]
@@ -919,12 +1117,7 @@ def get_reply(message, user=None, page_context=None):
     Takes message string, Django request.user, and page_context ('man', 'woman', 'accessory')
     Returns dictionary: {"text": str, "products": list, "quick_replies": list}
     """
-    if pd is None:
-        return {
-            'text': "Welcome to **Sneaker Squad**! 👟 Our chatbot assistant is warming up. Please browse our latest kicks using the top menu!",
-            'products': []
-        }
-    clean_msg = message.strip()
+    clean_msg = (message or '').strip()
     if not clean_msg:
         return {
             'text': "Kripya apna sawaal poochein, jaise: *'Nike shoes under 3000'* ya *'Mera order kahan hai?'*",
@@ -939,17 +1132,17 @@ def get_reply(message, user=None, page_context=None):
         reply_text, products, quick_replies = handle_quiz(df, clean_msg)
         return {'text': reply_text, 'products': products, 'quick_replies': quick_replies}
 
-    # Apply strict Page Context & Category Rules:
-    # 1. man/men context: ONLY gender in ['men', 'unisex'] (non-accessories)
-    # 2. woman/women context: ONLY gender in ['women', 'unisex'] (non-accessories)
+    # Apply strict Page Context & Category Rules (check women BEFORE men):
+    # 1. woman/women context: ONLY gender in ['women', 'unisex'] (non-accessories)
+    # 2. man/men context: ONLY gender in ['men', 'unisex'] (non-accessories)
     # 3. accessory context: ONLY category matching 'accessory'
     ctx = (page_context or '').lower().strip()
     msg_l = clean_msg.lower()
 
-    if ctx in ['man', 'men'] or re.search(r'\b(men|man|mens|gents|male)\b', msg_l):
-        df = df[df['gender_lower'].isin(['men', 'unisex']) & (~df['category_lower'].str.contains('accessor', na=False))]
-    elif ctx in ['woman', 'women'] or re.search(r'\b(women|woman|womens|ladies|female)\b', msg_l):
+    if ctx in ['woman', 'women'] or re.search(r'\b(women|woman|womens|ladies|female)\b', msg_l):
         df = df[df['gender_lower'].isin(['women', 'unisex']) & (~df['category_lower'].str.contains('accessor', na=False))]
+    elif ctx in ['man', 'men'] or re.search(r'\b(men|man|mens|gents|male)\b', msg_l):
+        df = df[df['gender_lower'].isin(['men', 'unisex']) & (~df['category_lower'].str.contains('accessor', na=False))]
     elif ctx in ['accessory', 'accessories'] or re.search(r'\b(accessory|accessories|care|cleaner|lace|laces|insole|brush|spray|shoe bag)\b', msg_l):
         df = df[df['category_lower'].str.contains('accessor', na=False)]
 

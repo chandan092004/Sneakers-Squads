@@ -13,14 +13,9 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   
-  <!-- CSS Files (Direct & Server Compatible) -->
+  <!-- CSS Files -->
   <link rel="stylesheet" href="{% static 'css/style.css' %}">
-  <link rel="stylesheet" href="../static/css/style.css">
-  <link rel="stylesheet" href="/static/css/style.css">
-  
   <link rel="stylesheet" href="{% static 'css/product.css' %}">
-  <link rel="stylesheet" href="../static/css/product.css">
-  <link rel="stylesheet" href="/static/css/product.css">
 </head>
 
 <body>
@@ -48,8 +43,8 @@
         <!-- Left Column: Gallery & Thumbnails -->
         <div class="product-gallery-sticky">
           <div class="product-main-image-wrap">
-            {% if product.badge %}
-            <span class="product-detail-badge {{ product.badge_class }}" id="product-badge">{{ product.badge }}</span>
+            {% if product.badge_text %}
+            <span class="product-detail-badge {{ product.badge_style }}" id="product-badge">{{ product.badge_text }}</span>
             {% else %}
             <span class="product-detail-badge" id="product-badge" style="display:none;">New Drop</span>
             {% endif %}
@@ -84,8 +79,8 @@
           
           <!-- Category & Brand Header -->
           <div class="product-header-meta">
-            <span class="product-brand-chip" id="product-brand">{{ product.brand.name|default:"Sneaker Squad" }}</span>
-            <span class="product-category-text" id="product-category">{{ product.category_name }}</span>
+            <span class="product-brand-chip" id="product-brand">{{ product.brand|default:"Sneaker Squad" }}</span>
+            <span class="product-category-text" id="product-category">{% if product.category %}{{ product.category.get_name_display }}{% else %}Sneakers{% endif %}</span>
           </div>
 
           <!-- Product Title -->

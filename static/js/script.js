@@ -249,8 +249,9 @@ function initCart() {
     }
   });
 
-  // Bind Add to Cart Buttons
+  // Bind Add to Cart Buttons (skip buttons that already declare an inline onclick handler to prevent double-add)
   document.querySelectorAll('.btn-add-cart').forEach(button => {
+    if (button.hasAttribute('onclick')) return;
     button.addEventListener('click', function(e) {
       e.preventDefault();
       if (typeof window.isUserAuthenticated === 'function' && !window.isUserAuthenticated()) {
@@ -271,7 +272,7 @@ function initCart() {
       const price = priceAttr ? parseFloat(priceAttr) : (parseFloat(card.querySelector('.current-price')?.innerText.replace(/[^0-9.]/g, '')) || 0);
       const image = card.querySelector('.product-image-box img')?.src || '';
 
-      addToCart({ id, title, price, image });
+      addToCart({ id, productId: id, name: title, title, price, image, size: 'UK 8' });
     });
   });
 
@@ -280,6 +281,73 @@ function initCart() {
 }
 
 let activeDiscountPercent = 0;
+let activeFreeShippingCoupon = false;
+let activeCouponCode = '';
+
+function populateCheckoutSavedAddresses() {
+  const wrap = document.getElementById('checkout-saved-addr-wrap');
+  const select = document.getElementById('chk_saved_address');
+  if (!wrap || !select) return;
+
+  const saved = Array.isArray(window.SQUAD_SAVED_ADDRESSES) ? window.SQUAD_SAVED_ADDRESSES : [];
+  const u = (() => { try { return JSON.parse(localStorage.getItem('sneaker_squad_user') || 'null'); } catch(e) { return null; } })();
+
+  if (u) {
+    const nameEl = document.getElementById('chk_name');
+    const phoneEl = document.getElementById('chk_phone');
+    const emailEl = document.getElementById('chk_email');
+    if (nameEl && !nameEl.value && u.displayName) nameEl.value = u.displayName;
+    if (phoneEl && !phoneEl.value && u.phone) phoneEl.value = u.phone;
+    if (emailEl && !emailEl.value && u.email) emailEl.value = u.email;
+  }
+
+  if (saved.length === 0) {
+    wrap.style.display = 'none';
+    return;
+  }
+
+  wrap.style.display = 'block';
+  select.innerHTML = '<option value="">-- Enter New Address Manually --</option>';
+  let defaultIdx = -1;
+  saved.forEach((a, idx) => {
+    const opt = document.createElement('option');
+    opt.value = String(idx);
+    opt.textContent = `${a.fullName} (${a.addressType.toUpperCase()}) - ${a.streetAddress}, ${a.city} - ${a.pincode}${a.isDefault ? ' [Default]' : ''}`;
+    select.appendChild(opt);
+    if (a.isDefault) defaultIdx = idx;
+  });
+
+  const applySaved = (idxVal) => {
+    if (idxVal === '' || !saved[Number(idxVal)]) return;
+    const addr = saved[Number(idxVal)];
+    document.getElementById('chk_name').value = addr.fullName || '';
+    document.getElementById('chk_phone').value = addr.phone || '';
+    document.getElementById('chk_address').value = [addr.streetAddress, addr.apartmentSuite].filter(Boolean).join(', ');
+    document.getElementById('chk_city').value = addr.city || '';
+    document.getElementById('chk_pincode').value = addr.pincode || '';
+  };
+
+  select.onchange = () => applySaved(select.value);
+  if (defaultIdx >= 0) {
+    select.value = String(defaultIdx);
+    applySaved(String(defaultIdx));
+  }
+}
+
+function getCsrfCookie(name = 'csrftoken') {
+  let cookieValue = null;
+  if (document.cookie && document.cookie !== '') {
+    const cookies = document.cookie.split(';');
+    for (let i = 0; i < cookies.length; i++) {
+      const cookie = cookies[i].trim();
+      if (cookie.substring(0, name.length + 1) === (name + '=')) {
+        cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+        break;
+      }
+    }
+  }
+  return cookieValue;
+}
 
 function initCheckoutModal() {
   const checkoutBtn = document.getElementById('btn-checkout');
@@ -297,7 +365,7 @@ function initCheckoutModal() {
   const successModal = document.getElementById('order-success-modal');
   const successModalClose = document.getElementById('success-modal-close');
 
-  if (checkoutBtn && modalOverlay) {
+  if (checkoutBtn) {
     checkoutBtn.addEventListener('click', () => {
       if (typeof window.isUserAuthenticated === 'function' && !window.isUserAuthenticated()) {
         if (typeof showToast === 'function') {
@@ -312,15 +380,31 @@ function initCheckoutModal() {
         showToast('Your bag is empty! Add kicks to proceed.', 'fa-triangle-exclamation');
         return;
       }
+      if (!modalOverlay) {
+        window.location.href = '/men?checkout=1';
+        return;
+      }
       // Close cart drawer & open modal
       if (cartDrawer && cartOverlay) {
         cartDrawer.classList.remove('open');
         cartOverlay.classList.remove('open');
       }
       activeDiscountPercent = 0;
+      activeFreeShippingCoupon = false;
+      activeCouponCode = '';
+      if (couponInput) couponInput.value = '';
+      if (couponMsg) couponMsg.style.display = 'none';
+      populateCheckoutSavedAddresses();
       updateCheckoutSummary();
       modalOverlay.style.display = 'flex';
     });
+  }
+
+  // Auto-open checkout if redirected from landing page with ?checkout=1
+  if (modalOverlay && new URLSearchParams(window.location.search).get('checkout') === '1' && cart && cart.length > 0) {
+    if (typeof window.isUserAuthenticated !== 'function' || window.isUserAuthenticated()) {
+      setTimeout(() => checkoutBtn && checkoutBtn.click(), 250);
+    }
   }
 
   if (modalClose && modalOverlay) {
@@ -336,22 +420,49 @@ function initCheckoutModal() {
   }
 
   if (applyCouponBtn && couponInput) {
-    applyCouponBtn.addEventListener('click', () => {
+    applyCouponBtn.addEventListener('click', async () => {
       const code = couponInput.value.trim().toUpperCase();
-      if (code === 'SQUAD20') {
-        activeDiscountPercent = 20;
-        couponMsg.style.display = 'block';
-        couponMsg.style.color = '#4ade80';
-        couponMsg.innerHTML = '<i class="fa-solid fa-circle-check"></i> Code <strong>SQUAD20</strong> applied! 20% discount unlocked.';
-        updateCheckoutSummary();
-      } else if (code === '') {
+      if (!code) {
         activeDiscountPercent = 0;
+        activeFreeShippingCoupon = false;
+        activeCouponCode = '';
         couponMsg.style.display = 'none';
         updateCheckoutSummary();
-      } else {
+        return;
+      }
+      const subtotal = cart.reduce((sum, item) => sum + (item.price * (item.qty || item.quantity || 1)), 0);
+      try {
+        const res = await fetch('/api/coupon/validate/', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRFToken': getCsrfCookie('csrftoken') || ''
+          },
+          body: JSON.stringify({ code, subtotal })
+        });
+        const data = await res.json();
+        if (res.ok && data.valid) {
+          activeDiscountPercent = Number(data.discount_percent || 0);
+          activeFreeShippingCoupon = Boolean(data.free_shipping);
+          activeCouponCode = data.code || code;
+          couponMsg.style.display = 'block';
+          couponMsg.style.color = '#4ade80';
+          couponMsg.innerHTML = `<i class="fa-solid fa-circle-check"></i> Code <strong>${escapeHtml(activeCouponCode)}</strong> applied! ${escapeHtml(data.description || '')}`;
+          updateCheckoutSummary();
+        } else {
+          activeDiscountPercent = 0;
+          activeFreeShippingCoupon = false;
+          activeCouponCode = '';
+          couponMsg.style.display = 'block';
+          couponMsg.style.color = '#f87171';
+          couponMsg.innerHTML = `<i class="fa-solid fa-circle-xmark"></i> ${escapeHtml(data.message || 'Invalid promo code.')}`;
+          updateCheckoutSummary();
+        }
+      } catch (e) {
         couponMsg.style.display = 'block';
         couponMsg.style.color = '#f87171';
-        couponMsg.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> Invalid promo code. Try <strong>SQUAD20</strong>';
+        couponMsg.textContent = 'Unable to validate coupon right now.';
       }
     });
   }
@@ -367,7 +478,7 @@ function initCheckoutModal() {
 
       let subtotal = cart.reduce((sum, item) => sum + (item.price * (item.qty || item.quantity || 1)), 0);
       let discount = subtotal * (activeDiscountPercent / 100);
-      let shipping = (subtotal - discount) >= 2999 ? 0 : (subtotal > 0 ? 150 : 0);
+      let shipping = (activeFreeShippingCoupon || (subtotal - discount) >= 2999) ? 0 : (subtotal > 0 ? 150 : 0);
       let grandTotal = (subtotal - discount) + shipping;
 
       const selectedPayment = document.querySelector('input[name="chk_payment"]:checked')?.value || 'RAZORPAY';
@@ -380,9 +491,11 @@ function initCheckoutModal() {
         city: document.getElementById('chk_city').value.trim(),
         postal_code: document.getElementById('chk_pincode').value.trim(),
         payment_method: selectedPayment,
+        coupon_code: activeCouponCode,
         total_amount: grandTotal,
         items: cart.map(it => ({
           id: it.id,
+          productId: it.productId || it.id,
           name: it.title || it.name,
           price: it.price,
           quantity: it.qty || it.quantity || 1,
@@ -391,20 +504,7 @@ function initCheckoutModal() {
         }))
       };
 
-      function getCookie(name) {
-        let cookieValue = null;
-        if (document.cookie && document.cookie !== '') {
-          const cookies = document.cookie.split(';');
-          for (let i = 0; i < cookies.length; i++) {
-            const cookie = cookies[i].trim();
-            if (cookie.substring(0, name.length + 1) === (name + '=')) {
-              cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
-              break;
-            }
-          }
-        }
-        return cookieValue;
-      }
+      const getCookie = getCsrfCookie;
 
       function handleOrderSuccess(data) {
         // Clear cart
@@ -456,8 +556,8 @@ function initCheckoutModal() {
             throw new Error(createData.message || 'Failed to initialize payment gateway.');
           }
 
-          // Check if Razorpay JS SDK loaded
-          if (typeof Razorpay !== 'undefined' && createData.key_id && !createData.key_id.startsWith('rzp_test_squadsneakers')) {
+          // Check if Razorpay JS SDK loaded with live/real Razorpay keys
+          if (typeof Razorpay !== 'undefined' && createData.key_id && !createData.test_mode && !createData.key_id.startsWith('rzp_test_squadsneakers')) {
             const rzpOptions = {
               key: createData.key_id,
               amount: createData.amount,
@@ -592,7 +692,7 @@ function updateCheckoutSummary() {
 
   let subtotal = cart.reduce((sum, item) => sum + (item.price * (item.qty || item.quantity || 1)), 0);
   let discount = subtotal * (activeDiscountPercent / 100);
-  let shipping = (subtotal - discount) >= 2999 ? 0 : (subtotal > 0 ? 150 : 0);
+  let shipping = (activeFreeShippingCoupon || (subtotal - discount) >= 2999) ? 0 : (subtotal > 0 ? 150 : 0);
   let grandTotal = (subtotal - discount) + shipping;
 
   if (subtotalEl) subtotalEl.innerText = `₹${subtotal.toLocaleString('en-IN')}`;
@@ -628,13 +728,14 @@ function addToCart(product) {
     if (pData) {
       product = {
         id: pData.id,
+        productId: pData.id,
         name: pData.name,
         price: pData.price,
         image: pData.mainImage,
         size: pData.sizes ? pData.sizes[0] : 'UK 8'
       };
     } else {
-      product = { id: product, name: 'Sneaker Squad Kicks', price: 9999, image: '', size: 'UK 8' };
+      product = { id: product, productId: product, name: 'Sneaker Squad Kicks', price: 9999, image: '', size: 'UK 8' };
     }
   }
 
@@ -808,6 +909,15 @@ function initLiveSearch() {
   });
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function showSearchSuggestions(query, dropdown) {
   if (!dropdown) return;
   if (!query || query.length < 2) {
@@ -827,17 +937,17 @@ function showSearchSuggestions(query, dropdown) {
   }
 
   if (matches.length === 0) {
-    dropdown.innerHTML = `<div style="padding: 14px; text-align: center; color: #94a3b8; font-size: 0.88rem;"><i class="fa-solid fa-magnifying-glass"></i> No sneakers found for "${query}"</div>`;
+    dropdown.innerHTML = `<div style="padding: 14px; text-align: center; color: #94a3b8; font-size: 0.88rem;"><i class="fa-solid fa-magnifying-glass"></i> No sneakers found for "${escapeHtml(query)}"</div>`;
     dropdown.style.display = 'block';
     return;
   }
 
   dropdown.innerHTML = matches.map(p => `
-    <a href="/product-detail?id=${p.id}" style="display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,0.06); text-decoration: none; color: #fff; transition: background 0.2s ease;">
-      <img src="${p.mainImage || (p.colors && p.colors[0] ? p.colors[0].mainImage : '')}" alt="${p.name}" style="width: 42px; height: 42px; object-fit: cover; border-radius: 8px; background: #0b0d13;">
+    <a href="/product-detail?id=${encodeURIComponent(p.id)}" style="display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,0.06); text-decoration: none; color: #fff; transition: background 0.2s ease;">
+      <img src="${escapeHtml(p.mainImage || (p.colors && p.colors[0] ? p.colors[0].mainImage : '/static/img/shoe-1.jpg'))}" alt="${escapeHtml(p.name)}" style="width: 42px; height: 42px; object-fit: cover; border-radius: 8px; background: #0b0d13;">
       <div style="flex: 1;">
-        <div style="font-weight: 700; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${p.name}</div>
-        <div style="font-size: 0.78rem; color: #94a3b8;">${p.brand || 'Sneaker'} &bull; ${p.category || 'Footwear'}</div>
+        <div style="font-weight: 700; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(p.name)}</div>
+        <div style="font-size: 0.78rem; color: #94a3b8;">${escapeHtml(p.brand || 'Sneaker')} &bull; ${escapeHtml(p.category || 'Footwear')}</div>
       </div>
       <div style="color: #ff5a1f; font-weight: 800; font-size: 0.92rem;">₹${Number(p.price).toLocaleString('en-IN')}</div>
     </a>
@@ -1119,12 +1229,30 @@ function initNewsletter() {
   const form = document.querySelector('.newsletter-form');
   if (!form) return;
 
-  form.addEventListener('submit', (e) => {
+  form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const input = form.querySelector('.newsletter-input');
-    if (input && input.value.trim() !== '') {
-      showToast(`Subscribed successfully with ${input.value.trim()}! 🎁`, 'fa-paper-plane');
-      input.value = '';
+    const email = input ? input.value.trim() : '';
+    if (!email) return;
+    try {
+      const res = await fetch('/api/newsletter/subscribe/', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': getCsrfCookie('csrftoken') || ''
+        },
+        body: JSON.stringify({ email })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showToast(data.message || `Subscribed successfully with ${email}! 🎁`, 'fa-paper-plane');
+        input.value = '';
+      } else {
+        showToast(data.message || 'Please enter a valid email address.', 'fa-triangle-exclamation');
+      }
+    } catch (err) {
+      showToast('Unable to subscribe right now. Please try again.', 'fa-triangle-exclamation');
     }
   });
 }
@@ -1140,12 +1268,15 @@ function showToast(message, iconClass = 'fa-circle-check') {
     document.body.appendChild(toastContainer);
   }
 
+  const safeIcon = String(iconClass || 'fa-circle-check').replace(/[^a-zA-Z0-9_-]/g, '');
   const toast = document.createElement('div');
   toast.className = 'toast';
-  toast.innerHTML = `
-    <i class="fa-solid ${iconClass}"></i>
-    <span>${message}</span>
-  `;
+  const iconEl = document.createElement('i');
+  iconEl.className = `fa-solid ${safeIcon}`;
+  const spanEl = document.createElement('span');
+  spanEl.textContent = String(message || '');
+  toast.appendChild(iconEl);
+  toast.appendChild(spanEl);
 
   toastContainer.appendChild(toast);
 

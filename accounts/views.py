@@ -2,20 +2,73 @@ import json
 import uuid
 import re
 import os
+import logging
+import secrets
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
 from django.contrib.auth.decorators import login_required
-from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
+from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_POST, require_GET
 from django.views.decorators.cache import never_cache
-from django.db.models import Avg, Count, Q
+from django.core.cache import cache
+from django.db import transaction
+from django.db.models import Avg, Count, F, Q
+from decimal import Decimal
 from django.core.mail import send_mail
 from django.conf import settings
 from .middleware import generate_permanent_token, verify_permanent_token, generate_admin_token, verify_admin_token, PERMANENT_AUTH_MAX_AGE
 import time
 from django.core import signing
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
+COMMON_WEAK_PASSWORDS = {'123456', '12345678', 'password', 'qwerty', '111111', 'admin123', 'sneaker123'}
+
+
+def validate_uploaded_image(uploaded_file, max_mb=5):
+    """Validates image size, extension, and binary image integrity using Pillow."""
+    if not uploaded_file:
+        return True, None
+    max_bytes = max_mb * 1024 * 1024
+    if getattr(uploaded_file, 'size', 0) > max_bytes:
+        return False, f"Image file is too large (max {max_mb}MB allowed)."
+    ext = os.path.splitext(getattr(uploaded_file, 'name', '') or '')[1].lower()
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        return False, "Invalid image format. Only JPG, PNG, and WEBP files are allowed."
+    try:
+        from PIL import Image
+        uploaded_file.seek(0)
+        img = Image.open(uploaded_file)
+        img.verify()
+        uploaded_file.seek(0)
+    except Exception:
+        return False, "Uploaded file is not a valid image."
+    return True, None
+
+
+def get_client_ip(request):
+    xff = request.META.get('HTTP_X_FORWARDED_FOR')
+    if xff:
+        return xff.split(',')[0].strip()
+    return request.META.get('REMOTE_ADDR', 'unknown')
+
+
+def is_rate_limited(bucket_key, limit, window_seconds):
+    """Lightweight sliding-counter rate limit via Django cache."""
+    try:
+        count = cache.get(bucket_key, 0)
+        if count >= limit:
+            return True
+        if count == 0:
+            cache.set(bucket_key, 1, timeout=window_seconds)
+        else:
+            cache.incr(bucket_key)
+    except Exception:
+        pass
+    return False
 
 RESET_OTP_SALT = 'squad_otp_reset_salt_v3'
 RESET_VERIFIED_SALT = 'squad_otp_verified_salt_v3'
@@ -90,7 +143,11 @@ try:
     import razorpay
 except ImportError:
     razorpay = None
-from .models import UserProfile, UserAddress, WishlistItem, PasswordResetToken, Order, OrderItem, Product, ProductReview
+from .models import (
+    UserProfile, UserAddress, WishlistItem, PasswordResetToken,
+    Order, OrderItem, Product, ProductReview, NewsletterSubscriber
+)
+from chatbot.models import Offer
 
 
 
@@ -151,6 +208,9 @@ def api_register(request):
 
     if len(password) < 6:
         return JsonResponse({'success': False, 'message': 'Password must be at least 6 characters long.'}, status=400)
+
+    if password.isdigit() or password.lower() in COMMON_WEAK_PASSWORDS:
+        return JsonResponse({'success': False, 'message': 'Please choose a stronger password (include letters and avoid common passwords).'}, status=400)
 
     if User.objects.filter(email=email).exists():
         return JsonResponse({'success': False, 'message': 'An account with this email already exists. Please login.'}, status=400)
@@ -298,6 +358,11 @@ def api_login(request):
     if not username_or_email or not password:
         return JsonResponse({'success': False, 'message': 'Username/Email and password are required.'}, status=400)
 
+    client_ip = get_client_ip(request)
+    rl_key = f"login_fail:{client_ip}:{username_or_email.lower()}"
+    if cache.get(rl_key, 0) >= 10:
+        return JsonResponse({'success': False, 'message': 'Too many failed login attempts. Please wait 5 minutes and try again.'}, status=429)
+
     # Support login with either Email OR Username
     user_obj = None
     if '@' in username_or_email:
@@ -314,6 +379,10 @@ def api_login(request):
     if user is not None:
         if not user.is_active:
             return JsonResponse({'success': False, 'message': 'Your account is disabled.'}, status=403)
+        try:
+            cache.delete(rl_key)
+        except Exception:
+            pass
         
         user.backend = 'django.contrib.auth.backends.ModelBackend'
         login(request, user)
@@ -359,6 +428,7 @@ def api_login(request):
             )
         return response
     else:
+        is_rate_limited(rl_key, 10, 300)
         return JsonResponse({'success': False, 'message': 'Invalid email/username or password. Please try again.'}, status=401)
 
 
@@ -380,8 +450,7 @@ def api_user_state(request):
     if not user or not user.is_authenticated:
         token = (
             request.COOKIES.get('squad_auth_token') or 
-            request.META.get('HTTP_X_SQUAD_AUTH_TOKEN') or 
-            request.GET.get('auth_token')
+            request.META.get('HTTP_X_SQUAD_AUTH_TOKEN')
         )
         if token:
             restored_user = verify_permanent_token(token)
@@ -403,7 +472,8 @@ def api_user_state(request):
             'user': serialize_user(user),
             'token': auth_token,
             'wishlist': wishlist_ids,
-            'wishlistCount': len(wishlist_ids)
+            'wishlistCount': len(wishlist_ids),
+            'addresses': get_serialized_addresses(user),
         })
         is_secure = request.is_secure() or request.META.get('HTTP_X_FORWARDED_PROTO') == 'https'
         response.set_cookie(
@@ -627,9 +697,13 @@ def api_profile_update(request):
     if state:
         profile.state = state
 
-    # Check for avatar file upload
+    # Check for avatar file upload with strict image validation
     if 'avatar' in request.FILES:
-        profile.avatar = request.FILES['avatar']
+        avatar_file = request.FILES['avatar']
+        ok, err_msg = validate_uploaded_image(avatar_file, max_mb=5)
+        if not ok:
+            return JsonResponse({'success': False, 'message': err_msg}, status=400)
+        profile.avatar = avatar_file
 
     profile.save()
 
@@ -656,6 +730,9 @@ def api_change_password(request):
     if len(new_password) < 6:
         return JsonResponse({'success': False, 'message': 'New password must be at least 6 characters long.'}, status=400)
 
+    if new_password.isdigit() or new_password.lower() in COMMON_WEAK_PASSWORDS:
+        return JsonResponse({'success': False, 'message': 'Please choose a stronger password (include letters and avoid common passwords).'}, status=400)
+
     request.user.set_password(new_password)
     request.user.save()
     # Re-authenticate session so user stays logged in
@@ -674,13 +751,15 @@ def api_change_password(request):
         'token': auth_token,
         'user': serialize_user(request.user)
     })
+    is_secure = request.is_secure() or request.META.get('HTTP_X_FORWARDED_PROTO') == 'https'
     response.set_cookie(
         'squad_auth_token',
         auth_token,
         max_age=PERMANENT_AUTH_MAX_AGE,
         path='/',
         samesite='Lax',
-        httponly=False
+        httponly=False,
+        secure=is_secure
     )
     return response
 
@@ -718,7 +797,6 @@ def send_mobile_sms(phone, otp_code):
             pass
 
 
-@csrf_exempt
 @require_POST
 def api_forgot_password(request):
     """
@@ -729,6 +807,10 @@ def api_forgot_password(request):
 
     if not identifier:
         return JsonResponse({'success': False, 'message': 'Please enter your registered Mobile Number or Email.'}, status=400)
+
+    client_ip = get_client_ip(request)
+    if is_rate_limited(f"otp_req:{client_ip}:{identifier.lower()}", 5, 300):
+        return JsonResponse({'success': False, 'message': 'Too many OTP requests. Please wait 5 minutes before trying again.'}, status=429)
 
     clean_digits = re.sub(r'[^0-9]', '', identifier)
     user = None
@@ -772,8 +854,7 @@ def api_forgot_password(request):
         otp_code = token_obj.otp_code
         db_token = token_obj.token
     except Exception:
-        import random
-        otp_code = f"{random.randint(100000, 999999)}"
+        otp_code = f"{100000 + secrets.randbelow(900000)}"
         db_token = uuid.uuid4().hex
 
     signed_token = generate_signed_otp_token(user, otp_code)
@@ -836,9 +917,8 @@ Team SNEAKER SQUAD 👟
             )
             email_sent = True
         except Exception as e:
-            import logging
-            logging.getLogger(__name__).error(f"Failed to send password reset email to {target_email}: {e}")
-            email_error = str(e)
+            logger.error(f"Failed to send password reset email for user {user.id}: {e}")
+            email_error = True
 
     # Mask target email for user privacy (e.g. ch***13@gmail.com)
     masked_email = target_email or ''
@@ -859,13 +939,9 @@ Team SNEAKER SQUAD 👟
         'masked_email': masked_email,
     }
 
-    if not email_sent and email_error:
-        resp_payload['email_error'] = email_error
-
     return JsonResponse(resp_payload)
 
 
-@csrf_exempt
 @require_POST
 def api_verify_otp(request):
     """
@@ -876,12 +952,24 @@ def api_verify_otp(request):
     token_str = data.get('token', '').strip()
     identifier = data.get('identifier', data.get('email', '')).strip()
 
-    if not otp_code or len(otp_code) != 6:
+    if not otp_code or len(otp_code) != 6 or not otp_code.isdigit():
         return JsonResponse({'success': False, 'message': 'Please enter the 6-digit OTP code.'}, status=400)
+
+    if not token_str and not identifier:
+        return JsonResponse({'success': False, 'message': 'Session token or email identifier is required.'}, status=400)
+
+    client_ip = get_client_ip(request)
+    attempt_key = f"otp_verify_fail:{client_ip}:{(identifier or token_str[:24]).lower()}"
+    if cache.get(attempt_key, 0) >= 5:
+        return JsonResponse({'success': False, 'message': 'Too many invalid OTP attempts. Please request a new OTP.'}, status=429)
 
     # 1. Stateless cryptographic token verification (100% resilient across serverless instances)
     verified_user = verify_signed_otp_token(token_str, otp_code, max_minutes=10)
     if verified_user:
+        try:
+            cache.delete(attempt_key)
+        except Exception:
+            pass
         unlocked_token = generate_signed_verified_token(verified_user)
         try:
             PasswordResetToken.objects.filter(user=verified_user, is_used=False).update(is_used=True)
@@ -893,25 +981,29 @@ def api_verify_otp(request):
             'token': unlocked_token
         })
 
-    # 2. Database token lookup fallback
+    # 2. Scoped database token lookup fallback (never unscoped by otp_code alone)
     token_obj = None
     if token_str:
-        token_obj = PasswordResetToken.objects.filter(token=token_str, is_used=False).first()
+        token_obj = PasswordResetToken.objects.filter(token=token_str, is_used=False).select_related('user').first()
 
     if not token_obj and identifier:
         user = User.objects.filter(email__iexact=identifier).first() or User.objects.filter(username__iexact=identifier).first()
         if user:
-            token_obj = PasswordResetToken.objects.filter(user=user, otp_code=otp_code, is_used=False).order_by('-created_at').first()
+            token_obj = PasswordResetToken.objects.filter(user=user, is_used=False).order_by('-created_at').first()
 
-    if not token_obj and otp_code:
-        token_obj = PasswordResetToken.objects.filter(otp_code=otp_code, is_used=False).order_by('-created_at').first()
-
-    if not token_obj or not token_obj.is_valid(max_minutes=10):
+    if not token_obj or not token_obj.is_valid(max_minutes=10) or token_obj.otp_code != otp_code:
+        if token_obj and not token_obj.is_used:
+            token_obj.attempts = (token_obj.attempts or 0) + 1
+            if token_obj.attempts >= 5:
+                token_obj.is_used = True
+            token_obj.save(update_fields=['attempts', 'is_used'])
+        is_rate_limited(attempt_key, 5, 600)
         return JsonResponse({'success': False, 'message': 'Invalid or expired OTP code (valid for 10 minutes). Please check your email or click Resend OTP.'}, status=400)
 
-    if token_obj.otp_code != otp_code:
-        return JsonResponse({'success': False, 'message': 'Incorrect OTP code. Please check your email.'}, status=400)
-
+    try:
+        cache.delete(attempt_key)
+    except Exception:
+        pass
     unlocked_token = generate_signed_verified_token(token_obj.user)
     return JsonResponse({
         'success': True,
@@ -920,7 +1012,6 @@ def api_verify_otp(request):
     })
 
 
-@csrf_exempt
 @require_POST
 def api_verify_otp_and_reset_password(request):
     """
@@ -936,6 +1027,9 @@ def api_verify_otp_and_reset_password(request):
     if not otp_code or not new_password:
         return JsonResponse({'success': False, 'message': 'Please enter the 6-digit OTP and your new password.'}, status=400)
 
+    if not token_str and not identifier:
+        return JsonResponse({'success': False, 'message': 'Account email/username or token is required.'}, status=400)
+
     if confirm_password and new_password != confirm_password:
         return JsonResponse({'success': False, 'message': 'Passwords do not match! Please check and re-enter.'}, status=400)
 
@@ -945,26 +1039,36 @@ def api_verify_otp_and_reset_password(request):
     if not re.search(r'[A-Za-z]', new_password) or not re.search(r'\d', new_password):
         return JsonResponse({'success': False, 'message': 'Password must contain at least one letter and one number.'}, status=400)
 
+    client_ip = get_client_ip(request)
+    attempt_key = f"otp_reset_fail:{client_ip}:{(identifier or token_str[:24]).lower()}"
+    if cache.get(attempt_key, 0) >= 5:
+        return JsonResponse({'success': False, 'message': 'Too many invalid OTP attempts. Please request a new OTP.'}, status=429)
+
     token_obj = None
 
     # 1. Search by token string if passed
     if token_str:
-        token_obj = PasswordResetToken.objects.filter(token=token_str, is_used=False).first()
+        token_obj = PasswordResetToken.objects.filter(token=token_str, is_used=False).select_related('user').first()
 
-    # 2. Search by OTP code and identifier if not matched
+    # 2. Search scoped by identifier (never by otp_code alone)
     if not token_obj and identifier:
         user = User.objects.filter(email__iexact=identifier).first() or User.objects.filter(username__iexact=identifier).first()
         if user:
-            token_obj = PasswordResetToken.objects.filter(user=user, otp_code=otp_code, is_used=False).order_by('-created_at').first()
+            token_obj = PasswordResetToken.objects.filter(user=user, is_used=False).order_by('-created_at').first()
 
-    if not token_obj and otp_code:
-        token_obj = PasswordResetToken.objects.filter(otp_code=otp_code, is_used=False).order_by('-created_at').first()
-
-    if not token_obj or not token_obj.is_valid(max_minutes=10):
+    if not token_obj or not token_obj.is_valid(max_minutes=10) or token_obj.otp_code != otp_code:
+        if token_obj and not token_obj.is_used:
+            token_obj.attempts = (token_obj.attempts or 0) + 1
+            if token_obj.attempts >= 5:
+                token_obj.is_used = True
+            token_obj.save(update_fields=['attempts', 'is_used'])
+        is_rate_limited(attempt_key, 5, 600)
         return JsonResponse({'success': False, 'message': 'Invalid or expired OTP code (valid for 10 minutes). Please request a new OTP.'}, status=400)
 
-    if token_obj.otp_code != otp_code:
-        return JsonResponse({'success': False, 'message': 'Incorrect OTP code. Please check your email.'}, status=400)
+    try:
+        cache.delete(attempt_key)
+    except Exception:
+        pass
 
     # Update Password
     user = token_obj.user
@@ -986,6 +1090,7 @@ def api_verify_otp_and_reset_password(request):
     except Exception:
         pass
     auth_token = generate_permanent_token(user)
+    is_secure = request.is_secure() or request.META.get('HTTP_X_FORWARDED_PROTO') == 'https'
 
     response = JsonResponse({
         'success': True,
@@ -999,12 +1104,12 @@ def api_verify_otp_and_reset_password(request):
         max_age=PERMANENT_AUTH_MAX_AGE,
         path='/',
         samesite='Lax',
-        httponly=False
+        httponly=False,
+        secure=is_secure
     )
     return response
 
 
-@csrf_exempt
 @require_POST
 def api_reset_password_submit(request):
     data = get_request_data(request)
@@ -1066,6 +1171,7 @@ def api_reset_password_submit(request):
             pass
     auth_token = generate_permanent_token(user)
 
+    is_secure = request.is_secure() or request.META.get('HTTP_X_FORWARDED_PROTO') == 'https'
     response = JsonResponse({
         'success': True,
         'message': 'Password updated successfully! Redirecting to login...',
@@ -1078,7 +1184,8 @@ def api_reset_password_submit(request):
         max_age=PERMANENT_AUTH_MAX_AGE,
         path='/',
         samesite='Lax',
-        httponly=False
+        httponly=False,
+        secure=is_secure
     )
     return response
 
@@ -1089,22 +1196,165 @@ def api_reset_password_submit(request):
 # ==========================================
 
 def get_razorpay_client():
-    """Initializes Razorpay client if valid API credentials are provided"""
-    key_id = getattr(settings, 'RAZORPAY_KEY_ID', os.environ.get('RAZORPAY_KEY_ID', 'rzp_test_squadsneakers'))
-    key_secret = getattr(settings, 'RAZORPAY_KEY_SECRET', os.environ.get('RAZORPAY_KEY_SECRET', 'test_secret_squad2026'))
-    if key_id and key_secret and not key_id.startswith('rzp_test_squadsneakers'):
+    """Initializes Razorpay client if valid API credentials are configured in settings/environment."""
+    key_id = getattr(settings, 'RAZORPAY_KEY_ID', '').strip()
+    key_secret = getattr(settings, 'RAZORPAY_KEY_SECRET', '').strip()
+    if razorpay and key_id and key_secret and not key_id.startswith('rzp_test_squadsneakers'):
         try:
             return razorpay.Client(auth=(key_id, key_secret)), key_id, key_secret
-        except Exception:
-            pass
+        except Exception as e:
+            logger.error(f"Razorpay client init failed: {e}")
     return None, key_id, key_secret
+
+
+def resolve_product_for_item(item_dict):
+    """Resolves authoritative Product record from cart item payload."""
+    candidates = []
+    for raw in (item_dict.get('productId'), item_dict.get('product_id'), item_dict.get('id')):
+        if raw:
+            val = str(raw).strip()
+            if val not in candidates:
+                candidates.append(val)
+    for code in candidates:
+        prod = Product.objects.filter(code=code, is_active=True).select_related('category').first()
+        if prod:
+            return prod
+    # Fallback prefix match for variant-suffixed IDs like "<code >-UK_8-Default"
+    for code in candidates:
+        prod = Product.objects.filter(is_active=True).filter(code__in=[
+            code.split('-UK_')[0],
+            code.split('-IND_')[0],
+            code.split('-Standard')[0],
+        ]).first()
+        if prod:
+            return prod
+    return None
+
+
+def compute_authoritative_order(items_data, coupon_code=''):
+    """
+    Validates cart items & stock against DB, computes authoritative subtotal,
+    Offer discount, shipping fee, and grand total using Decimal arithmetic.
+    Returns (validated_lines, subtotal, discount_amount, shipping_fee, grand_total, applied_coupon, error_msg).
+    """
+    validated_lines = []
+    subtotal = Decimal('0.00')
+    requested_qty_by_code = {}
+
+    for it in items_data:
+        try:
+            qty = int(it.get('quantity', it.get('qty', 1)))
+        except (ValueError, TypeError):
+            qty = 0
+        if qty <= 0 or qty > 20:
+            return None, Decimal('0.00'), Decimal('0.00'), Decimal('0.00'), Decimal('0.00'), '', 'Invalid item quantity (must be between 1 and 20).'
+
+        product = resolve_product_for_item(it)
+        if not product:
+            return None, Decimal('0.00'), Decimal('0.00'), Decimal('0.00'), Decimal('0.00'), '', f"Product '{it.get('name', it.get('id', 'Unknown'))}' is no longer available."
+
+        requested_qty_by_code[product.code] = requested_qty_by_code.get(product.code, 0) + qty
+        if not product.is_in_stock or product.stock_quantity < requested_qty_by_code[product.code]:
+            return None, Decimal('0.00'), Decimal('0.00'), Decimal('0.00'), Decimal('0.00'), '', f"Insufficient stock for {product.name} (Available: {product.stock_quantity})."
+
+        unit_price = Decimal(str(product.price)).quantize(Decimal('0.01'))
+        subtotal += unit_price * qty
+        validated_lines.append({
+            'product': product,
+            'product_id': product.code,
+            'product_name': product.title or product.name,
+            'product_price': unit_price,
+            'quantity': qty,
+            'product_image': product.primary_image_url,
+            'size': str(it.get('size', 'UK 8'))[:20],
+            'color': str(it.get('color', ''))[:50],
+        })
+
+    discount_amount = Decimal('0.00')
+    applied_coupon = ''
+    free_ship_coupon = False
+    clean_coupon = (coupon_code or '').strip().upper()
+    if clean_coupon:
+        offer = Offer.objects.filter(code__iexact=clean_coupon, active=True).first()
+        if offer:
+            applied_coupon = offer.code.upper()
+            if offer.discount_percent > 0:
+                discount_amount = (subtotal * Decimal(offer.discount_percent) / Decimal('100')).quantize(Decimal('0.01'))
+            elif 'SHIP' in applied_coupon:
+                free_ship_coupon = True
+
+    net_after_discount = max(Decimal('0.00'), subtotal - discount_amount)
+    if free_ship_coupon or net_after_discount >= Decimal('2999.00') or subtotal == Decimal('0.00'):
+        shipping_fee = Decimal('0.00')
+    else:
+        shipping_fee = Decimal('150.00')
+
+    grand_total = (net_after_discount + shipping_fee).quantize(Decimal('0.01'))
+    return validated_lines, subtotal, discount_amount, shipping_fee, grand_total, applied_coupon, None
+
+
+def restore_order_stock(order):
+    """Restores product stock for cancelled or failed orders."""
+    for item in order.items.all():
+        prod = Product.objects.filter(code=item.product_id).first()
+        if prod:
+            Product.objects.filter(pk=prod.pk).update(
+                stock_quantity=F('stock_quantity') + item.quantity,
+                is_in_stock=True
+            )
+
+
+@require_POST
+def api_validate_coupon(request):
+    """Server-side promo code validation against Offer model."""
+    data = get_request_data(request)
+    code = data.get('code', '').strip().upper()
+    try:
+        subtotal = Decimal(str(data.get('subtotal', 0) or 0))
+    except Exception:
+        subtotal = Decimal('0.00')
+
+    if not code:
+        return JsonResponse({'success': True, 'valid': False, 'discount_percent': 0, 'free_shipping': False, 'message': ''})
+
+    offer = Offer.objects.filter(code__iexact=code, active=True).first()
+    if not offer:
+        return JsonResponse({'success': False, 'valid': False, 'message': 'Invalid or expired promo code.'}, status=400)
+
+    free_shipping = ('SHIP' in offer.code.upper()) or (subtotal >= Decimal('2999.00'))
+    return JsonResponse({
+        'success': True,
+        'valid': True,
+        'code': offer.code.upper(),
+        'discount_percent': offer.discount_percent,
+        'free_shipping': free_shipping,
+        'description': offer.description,
+        'message': f"Code {offer.code.upper()} applied! {offer.description}"
+    })
+
+
+@require_POST
+def api_newsletter_subscribe(request):
+    """Persists newsletter email subscriptions in the database."""
+    data = get_request_data(request)
+    email = data.get('email', '').strip().lower()
+    if not email or not re.match(r"[^@]+@[^@]+\.[^@]+", email):
+        return JsonResponse({'success': False, 'message': 'Please enter a valid email address.'}, status=400)
+
+    sub, created = NewsletterSubscriber.objects.get_or_create(email=email, defaults={'is_active': True})
+    if not created and not sub.is_active:
+        sub.is_active = True
+        sub.save(update_fields=['is_active'])
+
+    msg = f"Subscribed successfully with {email}! 🎁" if created else f"{email} is already subscribed to Sneaker Squad drops! ⚡"
+    return JsonResponse({'success': True, 'message': msg})
 
 
 @require_POST
 def api_create_razorpay_order(request):
     """
-    Creates an official Razorpay Order ID for UPI/Cards/Netbanking checkout.
-    Seamlessly works with both live Razorpay keys and instant test mode simulator.
+    Creates an authoritative Razorpay Order ID for UPI/Cards/Netbanking checkout.
+    Computes totals & validates stock strictly on the backend inside transaction.atomic().
     """
     if not request.user.is_authenticated:
         return JsonResponse({
@@ -1114,6 +1364,15 @@ def api_create_razorpay_order(request):
             'message': 'Please sign in or create an account to initiate payment.'
         }, status=401)
 
+    client, key_id, key_secret = get_razorpay_client()
+    allow_sim = getattr(settings, 'RAZORPAY_ALLOW_TEST_SIMULATOR', False)
+    if not client and not allow_sim:
+        return JsonResponse({
+            'status': 'error',
+            'success': False,
+            'message': 'Online payment gateway is currently unavailable. Please choose Cash on Delivery.'
+        }, status=503)
+
     data = get_request_data(request)
     full_name = data.get('full_name', '').strip()
     email = data.get('email', '').strip()
@@ -1121,7 +1380,7 @@ def api_create_razorpay_order(request):
     street_address = data.get('address', '').strip()
     city = data.get('city', '').strip()
     pincode = data.get('postal_code', data.get('pincode', '')).strip()
-    total_amount = data.get('total_amount', 0)
+    coupon_code = data.get('coupon_code', '').strip()
     items_data = data.get('items', [])
 
     if not full_name or not phone or not street_address or not city:
@@ -1130,63 +1389,71 @@ def api_create_razorpay_order(request):
     if not items_data or len(items_data) == 0:
         return JsonResponse({'status': 'error', 'message': 'Your cart is empty.'}, status=400)
 
+    user = request.user
+
     try:
-        total_amount = float(total_amount)
-    except (ValueError, TypeError):
-        total_amount = 0.0
+        with transaction.atomic():
+            validated_lines, subtotal, discount_amount, shipping_fee, grand_total, applied_coupon, err_msg = compute_authoritative_order(items_data, coupon_code)
+            if err_msg:
+                return JsonResponse({'status': 'error', 'message': err_msg}, status=400)
 
-    amount_in_paise = int(round(total_amount * 100))
-    user = request.user if request.user.is_authenticated else None
+            amount_in_paise = int(round(grand_total * 100))
 
-    # 1. Create DB Order in Pending state
-    order = Order.objects.create(
-        user=user,
-        full_name=full_name,
-        email=email or (user.email if user else ''),
-        phone=phone,
-        street_address=street_address,
-        city=city,
-        pincode=pincode,
-        total_amount=total_amount,
-        payment_method='UPI / Online (Razorpay)',
-        payment_status='Pending',
-        status='CONFIRMED',
-    )
+            # 1. Create DB Order in Pending payment state
+            order = Order.objects.create(
+                user=user,
+                full_name=full_name,
+                email=email or user.email,
+                phone=phone,
+                street_address=street_address,
+                city=city,
+                pincode=pincode or '110001',
+                total_amount=grand_total,
+                discount_amount=discount_amount,
+                shipping_fee=shipping_fee,
+                payment_method='UPI',
+                payment_status='Pending',
+                status='CONFIRMED',
+            )
 
-    # 2. Add OrderItems
-    for it in items_data:
-        OrderItem.objects.create(
-            order=order,
-            product_id=it.get('id', 'item'),
-            product_name=it.get('name', it.get('title', 'Sneaker')),
-            product_price=float(it.get('price', 0)),
-            quantity=int(it.get('quantity', it.get('qty', 1))),
-            product_image=it.get('image', ''),
-            size=it.get('size', 'UK 8'),
-            color=it.get('color', '')
-        )
+            # 2. Add OrderItems and reserve stock atomically
+            for line in validated_lines:
+                OrderItem.objects.create(
+                    order=order,
+                    product_id=line['product_id'],
+                    product_name=line['product_name'],
+                    product_price=line['product_price'],
+                    quantity=line['quantity'],
+                    product_image=line['product_image'],
+                    size=line['size'],
+                    color=line['color'],
+                )
+                prod = line['product']
+                prod.stock_quantity = max(0, prod.stock_quantity - line['quantity'])
+                if prod.stock_quantity <= 0:
+                    prod.is_in_stock = False
+                prod.save(update_fields=['stock_quantity', 'is_in_stock'])
 
-    # 3. Create Gateway Order
-    client, key_id, key_secret = get_razorpay_client()
-    razorpay_order_id = None
+            # 3. Create Gateway Order
+            if client:
+                rzp_order = client.order.create({
+                    'amount': amount_in_paise,
+                    'currency': 'INR',
+                    'receipt': f"rcpt_{order.order_id}",
+                    'payment_capture': 1
+                })
+                razorpay_order_id = rzp_order.get('id')
+                if not razorpay_order_id:
+                    raise RuntimeError("Razorpay did not return an order ID.")
+            else:
+                razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
 
-    if client:
-        try:
-            rzp_order = client.order.create({
-                'amount': amount_in_paise,
-                'currency': 'INR',
-                'receipt': f"rcpt_{order.order_id}",
-                'payment_capture': 1
-            })
-            razorpay_order_id = rzp_order.get('id')
-        except Exception as e:
-            razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
-    else:
-        # Test Mode Simulated Razorpay Order ID
-        razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
+            order.razorpay_order_id = razorpay_order_id
+            order.save(update_fields=['razorpay_order_id'])
 
-    order.razorpay_order_id = razorpay_order_id
-    order.save()
+    except Exception as e:
+        logger.error(f"Error creating Razorpay order for user {user.id}: {e}")
+        return JsonResponse({'status': 'error', 'message': 'Unable to initialize payment gateway. Please try again.'}, status=502)
 
     return JsonResponse({
         'status': 'success',
@@ -1194,10 +1461,12 @@ def api_create_razorpay_order(request):
         'razorpay_order_id': razorpay_order_id,
         'order_id': order.order_id,
         'amount': amount_in_paise,
+        'total_amount': float(grand_total),
         'currency': 'INR',
-        'key_id': key_id,
+        'key_id': key_id or 'rzp_test_simulator',
+        'test_mode': not bool(client),
         'customer_name': full_name,
-        'customer_email': email or (user.email if user else ''),
+        'customer_email': email or user.email,
         'customer_phone': phone,
         'invoice_url': f"/accounts/order/{order.order_id}/invoice/"
     })
@@ -1206,7 +1475,8 @@ def api_create_razorpay_order(request):
 @require_POST
 def api_verify_payment(request):
     """
-    Verifies Razorpay payment signature & confirms the order
+    Verifies Razorpay cryptographic payment signature & confirms the order.
+    Enforces ownership, idempotency, and stock rollback on signature failure.
     """
     if not request.user.is_authenticated:
         return JsonResponse({
@@ -1224,27 +1494,66 @@ def api_verify_payment(request):
 
     order = None
     if order_id:
-        order = Order.objects.filter(order_id=order_id).first()
+        order = Order.objects.filter(order_id=order_id).prefetch_related('items').first()
     elif razorpay_order_id:
-        order = Order.objects.filter(razorpay_order_id=razorpay_order_id).first()
+        order = Order.objects.filter(razorpay_order_id=razorpay_order_id).prefetch_related('items').first()
 
     if not order:
         return JsonResponse({'status': 'error', 'message': 'Associated order not found.'}, status=404)
 
+    # Ownership check
+    is_owner = (
+        (order.user_id is not None and order.user_id == request.user.id)
+        or (request.user.email and order.email and order.email.lower() == request.user.email.lower())
+    )
+    if not is_owner and not request.user.is_staff:
+        return JsonResponse({'status': 'error', 'message': 'Unauthorized.'}, status=403)
+
+    # Prevent duplicate verification / replay
+    if order.payment_status == 'Paid':
+        return JsonResponse({
+            'status': 'success',
+            'success': True,
+            'already_paid': True,
+            'message': f'Order #{order.order_id} is already verified and paid.',
+            'order_id': order.order_id,
+            'payment_id': order.razorpay_payment_id,
+            'tracking_number': order.tracking_number,
+            'courier': order.courier_partner,
+            'estimated_delivery': order.estimated_delivery,
+            'invoice_url': f"/accounts/order/{order.order_id}/invoice/"
+        })
+
     client, key_id, key_secret = get_razorpay_client()
-    
-    # If live keys, perform cryptographic verification
-    if client and razorpay_signature:
+    allow_sim = getattr(settings, 'RAZORPAY_ALLOW_TEST_SIMULATOR', False)
+
+    if client:
+        # Strict cryptographic signature check whenever live/test keys are configured
+        if not razorpay_payment_id or not razorpay_signature:
+            with transaction.atomic():
+                if order.status != 'CANCELLED':
+                    restore_order_stock(order)
+                order.payment_status = 'Failed'
+                order.status = 'CANCELLED'
+                order.save(update_fields=['payment_status', 'status'])
+            return JsonResponse({'status': 'error', 'message': 'Missing payment signature or payment ID.'}, status=400)
         try:
             client.utility.verify_payment_signature({
                 'razorpay_order_id': razorpay_order_id or order.razorpay_order_id,
                 'razorpay_payment_id': razorpay_payment_id,
                 'razorpay_signature': razorpay_signature
             })
-        except razorpay.errors.SignatureVerificationError:
-            order.payment_status = 'Failed'
-            order.save()
+        except Exception:
+            with transaction.atomic():
+                if order.status != 'CANCELLED':
+                    restore_order_stock(order)
+                order.payment_status = 'Failed'
+                order.status = 'CANCELLED'
+                order.save(update_fields=['payment_status', 'status'])
             return JsonResponse({'status': 'error', 'message': 'Payment signature verification failed.'}, status=400)
+    else:
+        if not allow_sim or not (order.razorpay_order_id or '').startswith('order_test_'):
+            return JsonResponse({'status': 'error', 'message': 'Payment verification unavailable.'}, status=400)
 
     # Mark as Paid & Confirmed
     order.payment_status = 'Paid'
@@ -1252,7 +1561,7 @@ def api_verify_payment(request):
     order.razorpay_payment_id = razorpay_payment_id or f"pay_test_{uuid.uuid4().hex[:12]}"
     if razorpay_signature:
         order.razorpay_signature = razorpay_signature
-    order.save()
+    order.save(update_fields=['payment_status', 'status', 'razorpay_payment_id', 'razorpay_signature'])
 
     return JsonResponse({
         'status': 'success',
@@ -1269,7 +1578,7 @@ def api_verify_payment(request):
 
 @require_POST
 def api_checkout(request):
-    """Standard / COD Checkout API"""
+    """Standard / COD Checkout API with atomic stock validation and server-side pricing."""
     if not request.user.is_authenticated:
         return JsonResponse({
             'status': 'error',
@@ -1285,9 +1594,12 @@ def api_checkout(request):
     street_address = data.get('address', '').strip()
     city = data.get('city', '').strip()
     pincode = data.get('postal_code', data.get('pincode', '')).strip()
-    payment_method = data.get('payment_method', 'COD')
-    total_amount = data.get('total_amount', 0)
+    payment_method = data.get('payment_method', 'COD').strip().upper()
+    coupon_code = data.get('coupon_code', '').strip()
     items_data = data.get('items', [])
+
+    if payment_method != 'COD':
+        return JsonResponse({'status': 'error', 'message': 'Online payments must be verified through the Razorpay gateway.'}, status=400)
 
     if not full_name or not phone or not street_address or not city:
         return JsonResponse({'status': 'error', 'message': 'Please provide all delivery details.'}, status=400)
@@ -1295,44 +1607,52 @@ def api_checkout(request):
     if not items_data or len(items_data) == 0:
         return JsonResponse({'status': 'error', 'message': 'Your cart is empty.'}, status=400)
 
-    user = request.user if request.user.is_authenticated else None
+    user = request.user
 
-    try:
-        total_amount = float(total_amount)
-    except (ValueError, TypeError):
-        total_amount = 0.0
+    with transaction.atomic():
+        validated_lines, subtotal, discount_amount, shipping_fee, grand_total, applied_coupon, err_msg = compute_authoritative_order(items_data, coupon_code)
+        if err_msg:
+            return JsonResponse({'status': 'error', 'message': err_msg}, status=400)
 
-    order = Order.objects.create(
-        user=user,
-        full_name=full_name,
-        email=email or (user.email if user else ''),
-        phone=phone,
-        street_address=street_address,
-        city=city,
-        pincode=pincode,
-        total_amount=total_amount,
-        payment_method='Cash On Delivery (COD)' if payment_method == 'COD' else payment_method,
-        payment_status='Paid' if payment_method == 'UPI' else 'Pending',
-        status='CONFIRMED',
-    )
-
-    for it in items_data:
-        OrderItem.objects.create(
-            order=order,
-            product_id=it.get('id', 'item'),
-            product_name=it.get('name', it.get('title', 'Sneaker')),
-            product_price=float(it.get('price', 0)),
-            quantity=int(it.get('quantity', it.get('qty', 1))),
-            product_image=it.get('image', ''),
-            size=it.get('size', 'UK 8'),
-            color=it.get('color', '')
+        order = Order.objects.create(
+            user=user,
+            full_name=full_name,
+            email=email or user.email,
+            phone=phone,
+            street_address=street_address,
+            city=city,
+            pincode=pincode or '110001',
+            total_amount=grand_total,
+            discount_amount=discount_amount,
+            shipping_fee=shipping_fee,
+            payment_method='COD',
+            payment_status='Pending',
+            status='CONFIRMED',
         )
+
+        for line in validated_lines:
+            OrderItem.objects.create(
+                order=order,
+                product_id=line['product_id'],
+                product_name=line['product_name'],
+                product_price=line['product_price'],
+                quantity=line['quantity'],
+                product_image=line['product_image'],
+                size=line['size'],
+                color=line['color'],
+            )
+            prod = line['product']
+            prod.stock_quantity = max(0, prod.stock_quantity - line['quantity'])
+            if prod.stock_quantity <= 0:
+                prod.is_in_stock = False
+            prod.save(update_fields=['stock_quantity', 'is_in_stock'])
 
     return JsonResponse({
         'status': 'success',
         'success': True,
         'message': f'Order #{order.order_id} placed successfully!',
         'order_id': order.order_id,
+        'total_amount': float(grand_total),
         'tracking_number': order.tracking_number,
         'courier': order.courier_partner,
         'estimated_delivery': order.estimated_delivery,
@@ -1345,7 +1665,7 @@ def api_cancel_order(request, order_id):
     if not request.user.is_authenticated:
         return JsonResponse({'success': False, 'message': 'Authentication required.'}, status=401)
     
-    order = Order.objects.filter(order_id=order_id).first()
+    order = Order.objects.filter(order_id=order_id).prefetch_related('items').first()
     if not order:
         return JsonResponse({'success': False, 'message': 'Order not found.'}, status=404)
 
@@ -1357,19 +1677,23 @@ def api_cancel_order(request, order_id):
     if order.status in ['SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED']:
         return JsonResponse({'success': False, 'message': 'Cannot cancel order once it is shipped or in transit.'}, status=400)
 
-    # Delete order completely so it disappears from tracking and invoice URL is wiped
-    order.delete()
-    
-    # Return updated count
+    if order.status == 'CANCELLED':
+        return JsonResponse({'success': False, 'message': 'Order is already cancelled.'}, status=400)
+
+    # Preserve order audit history, mark CANCELLED, and restore product stock atomically
+    with transaction.atomic():
+        restore_order_stock(order)
+        order.status = 'CANCELLED'
+        order.save(update_fields=['status'])
+
     if request.user.email:
-        from django.db.models import Q
         remaining_count = Order.objects.filter(Q(user=request.user) | Q(email__iexact=request.user.email)).count()
     else:
         remaining_count = Order.objects.filter(user=request.user).count()
 
     return JsonResponse({
         'success': True,
-        'message': f'Order #{order_id} has been cancelled and removed from your account.',
+        'message': f'Order #{order_id} has been cancelled and stock restored.',
         'ordersCount': remaining_count
     })
 
@@ -1406,8 +1730,11 @@ def api_delete_order(request, order_id):
 def invoice_view(request, order_id):
     """
     Renders official printable Tax Invoice / Bill for an order.
-    Returns 404 if the order has been deleted by the user.
+    Strictly enforces authentication and ownership (order owner, matching email, or staff).
     """
+    if not request.user or not request.user.is_authenticated:
+        return render(request, 'auth_restore.html', {'next': request.get_full_path()}, status=401)
+
     order = Order.objects.filter(order_id=order_id).prefetch_related('items').first()
     if not order:
         return HttpResponse(
@@ -1425,11 +1752,13 @@ def invoice_view(request, order_id):
             status=404
         )
 
-    # Authorization Check (Only owner, email match, or staff can view)
-    if request.user.is_authenticated:
-        is_owner = (order.user == request.user) or (request.user.email and order.email.lower() == request.user.email.lower())
-        if not is_owner and not request.user.is_staff and order.user is not None:
-            return HttpResponse("<h3 style='text-align:center; padding:50px;'>Unauthorized to view this invoice.</h3>", status=403)
+    # Strict Authorization Check (Only owner, matching email, or staff can view)
+    is_owner = (
+        (order.user_id is not None and order.user_id == request.user.id)
+        or (request.user.email and order.email and order.email.lower() == request.user.email.lower())
+    )
+    if not is_owner and not request.user.is_staff and not request.user.is_superuser:
+        return HttpResponse("<h3 style='text-align:center; padding:50px;'>Unauthorized to view this invoice.</h3>", status=403)
 
     tax = order.get_tax_breakup()
     return render(request, 'invoice.html', {'order': order, 'tax': tax})
@@ -1440,15 +1769,14 @@ def invoice_view(request, order_id):
 # 7. HTML PAGE VIEWS (Dashboard & Reset Page)
 # ==========================================
 
+@ensure_csrf_cookie
 def dashboard_view(request):
     user = request.user
     if not user or not user.is_authenticated:
-        # Check if auth token is present in cookies, custom headers, or query parameters
+        # Check if auth token is present in cookies or custom headers (never URL query params)
         token = (
             request.COOKIES.get('squad_auth_token') or 
-            request.META.get('HTTP_X_SQUAD_AUTH_TOKEN') or 
-            request.GET.get('auth_token') or
-            request.GET.get('squad_auth_token')
+            request.META.get('HTTP_X_SQUAD_AUTH_TOKEN')
         )
         if token:
             candidate = verify_permanent_token(token)
@@ -1463,8 +1791,7 @@ def dashboard_view(request):
         # Check if staff admin is accessing the dashboard
         admin_token = (
             request.COOKIES.get('squad_admin_token') or 
-            request.META.get('HTTP_X_SQUAD_ADMIN_TOKEN') or
-            request.GET.get('admin_token')
+            request.META.get('HTTP_X_SQUAD_ADMIN_TOKEN')
         )
         if admin_token:
             admin_user = verify_admin_token(admin_token)
@@ -1515,17 +1842,32 @@ def dashboard_view(request):
     return response
 
 
+@ensure_csrf_cookie
 def reset_password_page_view(request, token):
-    token_obj = PasswordResetToken.objects.filter(token=token).first()
+    token_obj = PasswordResetToken.objects.filter(token=token).select_related('user').first()
     is_valid = token_obj.is_valid() if token_obj else False
 
     user_name = ''
+    submit_token = token
     if token_obj and is_valid:
         profile = get_user_profile(token_obj.user)
         user_name = profile.get_display_name() if profile else (token_obj.user.first_name or token_obj.user.username)
+    else:
+        # Also support signed OTP email link tokens cleanly
+        try:
+            payload = signing.loads(token, salt=RESET_OTP_SALT, max_age=600)
+            uid = payload.get('user_id')
+            user_obj = User.objects.filter(id=uid, is_active=True).first() if uid else None
+            if user_obj:
+                is_valid = True
+                submit_token = generate_signed_verified_token(user_obj)
+                profile = get_user_profile(user_obj)
+                user_name = profile.get_display_name() if profile else (user_obj.first_name or user_obj.username)
+        except Exception:
+            pass
 
     context = {
-        'token': token,
+        'token': submit_token,
         'is_valid': is_valid,
         'user_name': user_name
     }
@@ -1536,7 +1878,6 @@ def reset_password_page_view(request, token):
 # 8. CUSTOMER SNEAKER REVIEWS & RATINGS APIS
 # ==========================================
 
-@csrf_exempt
 @require_POST
 def api_submit_review(request):
     """
@@ -1557,6 +1898,10 @@ def api_submit_review(request):
     user_name = request.POST.get('user_name', '').strip()
     user_email = request.POST.get('user_email', '').strip()
     review_image = request.FILES.get('review_image', None)
+    if review_image:
+        ok, err_msg = validate_uploaded_image(review_image, max_mb=5)
+        if not ok:
+            return JsonResponse({'success': False, 'message': err_msg}, status=400)
 
     if not product_code:
         return JsonResponse({'success': False, 'message': 'Product identifier is required.'}, status=400)
@@ -1583,7 +1928,16 @@ def api_submit_review(request):
     if not user_email and user:
         user_email = user.email
 
-    product = Product.objects.filter(code=product_code).first()
+    product = Product.objects.filter(code=product_code, is_active=True).first()
+    if not product:
+        return JsonResponse({'success': False, 'message': 'Product not found.'}, status=404)
+
+    # Determine Verified Buyer badge dynamically from actual non-cancelled orders
+    verified_query = OrderItem.objects.filter(product_id=product_code).exclude(order__status='CANCELLED')
+    if user.email:
+        is_verified = verified_query.filter(Q(order__user=user) | Q(order__email__iexact=user.email)).exists()
+    else:
+        is_verified = verified_query.filter(order__user=user).exists()
 
     # Create Review
     review = ProductReview.objects.create(
@@ -1596,7 +1950,7 @@ def api_submit_review(request):
         title=title or ('Verified Drop Review 🔥' if rating_int >= 4 else 'Sneaker Review'),
         comment=comment,
         review_image=review_image,
-        is_verified_buyer=True,
+        is_verified_buyer=is_verified,
         is_approved=True
     )
 

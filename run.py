@@ -43,8 +43,6 @@ def main():
     print(f"  Laptop / PC URL:   http://127.0.0.1:8000/")
     print(f"  Mobile Phone URL:  http://{local_ip}:8000/")
     print(f"  Admin Portal URL:  http://127.0.0.1:8000/admin/")
-    print(f"  Admin Username:    admin")
-    print(f"  Admin Password:    admin123")
     print("=" * 60)
     print("\nStarting Django Server on 0.0.0.0:8000 (Accessible from Phone and PC)...\n")
 

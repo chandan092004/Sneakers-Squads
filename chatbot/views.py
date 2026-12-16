@@ -1,10 +1,10 @@
 import json
-from django.http import JsonResponse, HttpResponseNotAllowed
-from django.views.decorators.csrf import csrf_exempt
+import re
+from django.http import JsonResponse
 from django.views.decorators.http import require_POST
 from .engine import get_reply
 
-@csrf_exempt
+
 @require_POST
 def chatbot_api(request):
     """
@@ -22,16 +22,16 @@ def chatbot_api(request):
             message = request.POST.get('message', '').strip()
             page_context = request.POST.get('page_context')
 
-        # Fallback to HTTP Referer to detect current page
+        # Fallback to HTTP Referer to detect current page (check women BEFORE men!)
         if not page_context:
             referer = request.META.get('HTTP_REFERER', '').lower()
-            if '/man' in referer or '/men' in referer:
-                page_context = 'man'
-            elif '/woman' in referer or '/women' in referer:
+            if re.search(r'/(?:woman|women)(?:[/?#]|$)', referer):
                 page_context = 'woman'
+            elif re.search(r'/(?:man|men)(?:[/?#]|$)', referer):
+                page_context = 'man'
             elif '/accessor' in referer:
                 page_context = 'accessory'
-    except Exception as e:
+    except Exception:
         return JsonResponse({
             'text': "Invalid request format. Kripya JSON payload bhejein.",
             'products': []

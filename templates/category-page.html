@@ -15,12 +15,7 @@
   
   <!-- CSS Stylesheets -->
   <link rel="stylesheet" href="{% static 'css/style.css' %}">
-  <link rel="stylesheet" href="../static/css/style.css">
-  <link rel="stylesheet" href="/static/css/style.css">
-  
   <link rel="stylesheet" href="{% static 'css/men.css' %}">
-  <link rel="stylesheet" href="../static/css/men.css">
-  <link rel="stylesheet" href="/static/css/men.css">
 </head>
 
 <body>
@@ -83,7 +78,7 @@
         </div>
 
         <div class="filter-controls-right">
-          <span class="products-count" id="products-count-text">Showing {{ category.name }} sneakers</span>
+          <span class="products-count" id="products-count-text">Showing {{ products_count|default:products.count }} items</span>
           <div class="sort-select-wrapper">
             <select class="sort-select" id="sort-select" aria-label="Sort products">
               <option value="featured">Sort by: Featured</option>
@@ -96,10 +91,44 @@
         </div>
       </div>
 
-      <!-- Product Grid (Dynamic Items or Blank Scaffold State) -->
+      <!-- Product Grid (Dynamic ORM Queryset with Blank Scaffold Fallback) -->
       <div class="product-grid" id="category-product-grid">
-        
-        <!-- Default State for New Category -->
+        {% for product in products %}
+        <article class="product-card" data-id="{{ product.code }}" data-tag="{{ product.tag|lower }} {{ product.subcategory.slug|default:'' }}" data-category="{{ product.category.slug|default:'' }}" data-subcat="{{ product.subcategory.slug|default:'' }}" data-price="{{ product.price }}" data-rating="{{ product.rating }}">
+          <div class="product-image-box">
+            {% if product.badge_text %}
+              <span class="product-badge {{ product.badge_style }}">{{ product.badge_text }}</span>
+            {% elif product.is_trending %}
+              <span class="product-badge hot">Trending</span>
+            {% endif %}
+            <button class="wishlist-btn" title="Add to Wishlist" aria-label="Wishlist"><i class="fa-regular fa-heart"></i></button>
+            <a href="/product-detail?id={{ product.code }}" class="product-img-link" title="{{ product.title|default:product.name }}">
+              <img src="{{ product.primary_image_url }}" alt="{{ product.title|default:product.name }}" onerror="this.onerror=null; this.src='/static/img/shoe-1.jpg';" loading="lazy">
+            </a>
+          </div>
+          <div class="product-info">
+            <span class="product-category-meta">{{ product.brand }} &bull; {% if product.subcategory %}{{ product.subcategory.name }}{% else %}{{ category.name }}{% endif %}</span>
+            <h3 class="product-title"><a href="/product-detail?id={{ product.code }}">{{ product.title|default:product.name }}</a></h3>
+            <div class="product-rating">
+              <i class="fa-solid fa-star"></i>
+              <span class="rating-value">{{ product.rating }}</span>
+              <span class="rating-count">({{ product.reviews_count }})</span>
+            </div>
+            <div class="product-price-row">
+              <span class="current-price">₹{{ product.price|floatformat:0 }}</span>
+              {% if product.original_price and product.original_price > product.price %}
+                <span class="original-price">₹{{ product.original_price|floatformat:0 }}</span>
+                <span class="discount-badge">-{{ product.get_discount_percentage }}%</span>
+              {% endif %}
+            </div>
+            <div class="product-action-row">
+              <a href="/product-detail?id={{ product.code }}" class="btn-view-product"><i class="fa-solid fa-eye"></i> View</a>
+              <button class="btn-add-cart" onclick="addToCart('{{ product.code }}')"><i class="fa-solid fa-cart-plus"></i> Add</button>
+            </div>
+          </div>
+        </article>
+        {% empty %}
+        <!-- Default State for Empty Category -->
         <div style="grid-column: 1 / -1; background: #0b0e14; border: 1.5px dashed rgba(255,255,255,0.12); border-radius: 20px; padding: 60px 24px; text-align: center; margin: 20px 0;">
           <div style="width: 76px; height: 76px; background: rgba(255,90,31,0.1); border: 2px solid rgba(255,90,31,0.3); border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 18px; color: var(--primary); font-size: 2rem;">
             <i class="fa-solid {{ category.icon_class|default:'fa-shoe-prints' }}"></i>
@@ -119,7 +148,7 @@
             </a>
           </div>
         </div>
-
+        {% endfor %}
       </div>
 
     </div>

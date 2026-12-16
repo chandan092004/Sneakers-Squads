@@ -1,4 +1,6 @@
 from django.contrib import admin
+from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
+from django.contrib.auth.models import User
 from django.utils.html import format_html
 from .models import (
     UserProfile,
@@ -12,8 +14,27 @@ from .models import (
     Product,
     ProductImage,
     ContactMessage,
-    ProductReview
+    ProductReview,
+    NewsletterSubscriber,
 )
+
+
+class UserProfileInline(admin.StackedInline):
+    model = UserProfile
+    can_delete = False
+    verbose_name_plural = 'Customer Profile'
+    fields = ('phone', 'city', 'state', 'gender', 'is_verified', 'avatar')
+
+
+admin.site.unregister(User)
+
+
+@admin.register(User)
+class CustomUserAdmin(BaseUserAdmin):
+    inlines = (UserProfileInline,)
+    list_display = ('username', 'email', 'first_name', 'last_name', 'is_staff', 'is_active', 'date_joined')
+    list_filter = ('is_staff', 'is_superuser', 'is_active', 'date_joined')
+    search_fields = ('username', 'email', 'first_name', 'last_name')
 
 
 class ProductImageInline(admin.TabularInline):
@@ -47,8 +68,26 @@ class ProductAdmin(admin.ModelAdmin):
     list_editable = ('price', 'stock_quantity', 'is_in_stock', 'is_featured', 'is_active')
     search_fields = ('title', 'name', 'brand', 'code', 'description', 'tag')
     list_filter = ('category', 'subcategory', 'gender', 'brand', 'is_in_stock', 'is_featured', 'is_active')
+    list_select_related = ('category', 'subcategory')
     list_per_page = 20
     inlines = [ProductImageInline]
+    actions = ['mark_in_stock', 'mark_out_of_stock', 'activate_products', 'deactivate_products']
+
+    @admin.action(description='Mark selected products as In Stock')
+    def mark_in_stock(self, request, queryset):
+        queryset.update(is_in_stock=True)
+
+    @admin.action(description='Mark selected products as Out of Stock')
+    def mark_out_of_stock(self, request, queryset):
+        queryset.update(is_in_stock=False)
+
+    @admin.action(description='Activate selected products on storefront')
+    def activate_products(self, request, queryset):
+        queryset.update(is_active=True)
+
+    @admin.action(description='Hide selected products from storefront')
+    def deactivate_products(self, request, queryset):
+        queryset.update(is_active=False)
 
     fieldsets = (
         ('👟 Essential Product Details (Quick Fill)', {
@@ -109,9 +148,27 @@ class OrderAdmin(admin.ModelAdmin):
     )
     list_filter = ('status', 'payment_status', 'payment_method', 'created_at')
     search_fields = ('order_id', 'full_name', 'email', 'phone', 'tracking_number')
+    list_select_related = ('user',)
     list_editable = ('status', 'payment_status')
     inlines = [OrderItemInline]
     readonly_fields = ('created_at', 'updated_at')
+    actions = ['mark_packed', 'mark_shipped', 'mark_out_for_delivery', 'mark_delivered']
+
+    @admin.action(description='Mark selected orders as Packed')
+    def mark_packed(self, request, queryset):
+        queryset.update(status='PACKED')
+
+    @admin.action(description='Mark selected orders as Shipped')
+    def mark_shipped(self, request, queryset):
+        queryset.update(status='SHIPPED')
+
+    @admin.action(description='Mark selected orders as Out for Delivery')
+    def mark_out_for_delivery(self, request, queryset):
+        queryset.update(status='OUT_FOR_DELIVERY')
+
+    @admin.action(description='Mark selected orders as Delivered')
+    def mark_delivered(self, request, queryset):
+        queryset.update(status='DELIVERED', payment_status='Paid')
 
     fieldsets = (
         ('📦 Essential Order Details (Quick Fill)', {
@@ -178,9 +235,19 @@ class ContactMessageAdmin(admin.ModelAdmin):
     list_display = ('name', 'email', 'phone', 'subject', 'status', 'created_at')
     list_filter = ('status', 'issue_type', 'created_at')
     search_fields = ('name', 'email', 'phone', 'order_id', 'subject', 'message')
+    list_select_related = ('user',)
     list_editable = ('status',)
     readonly_fields = ('created_at', 'updated_at')
     list_per_page = 25
+    actions = ['mark_in_progress', 'mark_resolved']
+
+    @admin.action(description='Mark selected inquiries as In Progress')
+    def mark_in_progress(self, request, queryset):
+        queryset.update(status='IN_PROGRESS')
+
+    @admin.action(description='Mark selected inquiries as Resolved')
+    def mark_resolved(self, request, queryset):
+        queryset.update(status='RESOLVED')
 
     fieldsets = (
         ('💬 Essential Inquiry Details', {
@@ -255,20 +322,21 @@ class UserAddressAdmin(admin.ModelAdmin):
 
 @admin.register(PasswordResetToken)
 class PasswordResetTokenAdmin(admin.ModelAdmin):
-    list_display = ('user', 'otp_code', 'is_used', 'created_at')
-    search_fields = ('user__username', 'user__email', 'otp_code')
+    list_display = ('user', 'is_used', 'attempts', 'created_at')
+    search_fields = ('user__username', 'user__email')
     list_filter = ('is_used', 'created_at')
-    readonly_fields = ('created_at',)
+    list_select_related = ('user',)
+    readonly_fields = ('token', 'otp_code', 'attempts', 'created_at')
 
     fieldsets = (
         ('🔑 Token Details (Essential)', {
             'fields': (
                 'user',
-                'otp_code',
-                'is_used'
+                'is_used',
+                'attempts'
             )
         }),
-        ('🛡️ System Token (Optional)', {
+        ('🛡️ System Metadata (Read-Only)', {
             'classes': ('collapse',),
             'fields': (
                 'token',
@@ -305,8 +373,18 @@ class ProductReviewAdmin(admin.ModelAdmin):
     list_editable = ('is_approved', 'is_verified_buyer')
     list_filter = ('rating', 'is_approved', 'is_verified_buyer', 'created_at')
     search_fields = ('product_code', 'user_name', 'user_email', 'title', 'comment')
+    list_select_related = ('product', 'user')
     readonly_fields = ('created_at', 'photo_preview')
     list_per_page = 20
+    actions = ['approve_reviews', 'hide_reviews']
+
+    @admin.action(description='Approve selected customer reviews')
+    def approve_reviews(self, request, queryset):
+        queryset.update(is_approved=True)
+
+    @admin.action(description='Hide selected customer reviews')
+    def hide_reviews(self, request, queryset):
+        queryset.update(is_approved=False)
 
     fieldsets = (
         ('⭐ Review Details (Quick Edit)', {
@@ -355,4 +433,12 @@ class ProductReviewAdmin(admin.ModelAdmin):
             )
         return "No Photo Attached"
     photo_preview.short_description = "Attached Sneaker Photo"
+
+
+@admin.register(NewsletterSubscriber)
+class NewsletterSubscriberAdmin(admin.ModelAdmin):
+    list_display = ('email', 'is_active', 'subscribed_at')
+    list_filter = ('is_active', 'subscribed_at')
+    search_fields = ('email',)
+    list_editable = ('is_active',)
 

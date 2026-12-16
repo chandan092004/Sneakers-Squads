@@ -97,17 +97,6 @@ def verify_permanent_token(token):
         if not user and email:
             user = User.objects.filter(email__iexact=email, is_active=True).first()
 
-        # Resilient serverless container user re-hydration:
-        # If cryptographically signed token is authentic but the ephemeral serverless container's SQLite was recycled:
-        if not user and username:
-            try:
-                user, _ = User.objects.get_or_create(
-                    username=username,
-                    defaults={'email': email or f"{username}@example.com", 'is_active': True}
-                )
-            except Exception:
-                user = User.objects.filter(username__iexact=username).first()
-
         if user and user.is_active:
             return user
     except (signing.BadSignature, signing.SignatureExpired):
@@ -144,11 +133,10 @@ class PermanentAuthMiddleware:
         if not is_logout_request:
             if is_admin_path:
                 # ADMIN PORTAL ROUTING:
-                # Check for verified permanent admin token
+                # Check for verified permanent admin token (cookies or header only, never URL query params)
                 admin_token = (
                     request.COOKIES.get('squad_admin_token') or 
-                    request.META.get('HTTP_X_SQUAD_ADMIN_TOKEN') or
-                    request.GET.get('admin_token')
+                    request.META.get('HTTP_X_SQUAD_ADMIN_TOKEN')
                 )
                 verified_admin = verify_admin_token(admin_token) if admin_token else None
 
@@ -156,9 +144,7 @@ class PermanentAuthMiddleware:
                     # Fallback check on squad_auth_token (if the user is staff/superuser)
                     general_token = (
                         request.COOKIES.get('squad_auth_token') or 
-                        request.META.get('HTTP_X_SQUAD_AUTH_TOKEN') or
-                        request.GET.get('auth_token') or
-                        request.GET.get('squad_auth_token')
+                        request.META.get('HTTP_X_SQUAD_AUTH_TOKEN')
                     )
                     if general_token:
                         candidate = verify_permanent_token(general_token)
@@ -187,9 +173,7 @@ class PermanentAuthMiddleware:
                     user_to_restore = None
                     general_token = (
                         request.COOKIES.get('squad_auth_token') or 
-                        request.META.get('HTTP_X_SQUAD_AUTH_TOKEN') or
-                        request.GET.get('auth_token') or
-                        request.GET.get('squad_auth_token')
+                        request.META.get('HTTP_X_SQUAD_AUTH_TOKEN')
                     )
                     if general_token:
                         user_to_restore = verify_permanent_token(general_token)
@@ -197,8 +181,7 @@ class PermanentAuthMiddleware:
                     if not user_to_restore:
                         admin_token = (
                             request.COOKIES.get('squad_admin_token') or
-                            request.META.get('HTTP_X_SQUAD_ADMIN_TOKEN') or
-                            request.GET.get('admin_token')
+                            request.META.get('HTTP_X_SQUAD_ADMIN_TOKEN')
                         )
                         if admin_token:
                             user_to_restore = verify_admin_token(admin_token)

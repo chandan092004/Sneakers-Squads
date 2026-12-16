@@ -2,12 +2,15 @@ import json
 from django.shortcuts import render, get_object_or_404
 from django.http import JsonResponse, HttpResponse
 from django.db.models import Q
+from django.views.decorators.csrf import ensure_csrf_cookie
 from accounts.models import Category, SubCategory, Product, ContactMessage
 
 # 1. Home / Landing Page
+@ensure_csrf_cookie
 def home(request):
-    featured_kicks = Product.objects.filter(is_active=True, is_featured=True)[:8]
-    trending_kicks = Product.objects.filter(is_active=True, is_trending=True)[:8]
+    base_qs = Product.objects.filter(is_active=True).select_related('category', 'subcategory').prefetch_related('product_images')
+    featured_kicks = base_qs.filter(is_featured=True)[:8]
+    trending_kicks = base_qs.filter(is_trending=True)[:8]
     context = {
         'featured_kicks': featured_kicks,
         'trending_kicks': trending_kicks,
@@ -15,6 +18,7 @@ def home(request):
     return render(request, 'index.html', context)
 
 # 2. Men's Catalog Controller (Dynamic Subcategory Filtering & Distinct Queryset)
+@ensure_csrf_cookie
 def men_view(request):
     """
     Men's Collection View:
@@ -28,7 +32,7 @@ def men_view(request):
         is_active=True,
         category__slug='men',
         gender__in=['men', 'unisex']
-    ).prefetch_related('product_images').distinct()
+    ).select_related('category', 'subcategory').prefetch_related('product_images').distinct()
 
     # Subcategory Filter via URL param ?type=
     subcat_filter = request.GET.get('type', '').strip().lower()
@@ -55,6 +59,7 @@ def men_view(request):
 
 
 # 3. Women's Catalog Controller (Dynamic Subcategory Filtering & Distinct Queryset)
+@ensure_csrf_cookie
 def women_view(request):
     """
     Women's Collection View:
@@ -68,7 +73,7 @@ def women_view(request):
         is_active=True,
         category__slug='women',
         gender__in=['women', 'unisex']
-    ).prefetch_related('product_images').distinct()
+    ).select_related('category', 'subcategory').prefetch_related('product_images').distinct()
 
     # Subcategory Filter via URL param ?type=
     subcat_filter = request.GET.get('type', '').strip().lower()
@@ -95,6 +100,7 @@ def women_view(request):
 
 
 # 4. Accessories Catalog Controller (Dynamic Subcategory Filtering & Distinct Queryset)
+@ensure_csrf_cookie
 def accessories_view(request):
     """
     Accessories Collection View:
@@ -107,7 +113,7 @@ def accessories_view(request):
     queryset = Product.objects.filter(
         is_active=True,
         category__slug='accessories'
-    ).prefetch_related('product_images').distinct()
+    ).select_related('category', 'subcategory').prefetch_related('product_images').distinct()
 
     # Subcategory Filter via URL param ?type=
     subcat_filter = request.GET.get('type', '').strip().lower()
@@ -143,6 +149,7 @@ accessories = accessories_view
 
 
 # 4b. About Us Brand Story & Mission Controller
+@ensure_csrf_cookie
 def about_view(request):
     """
     Brand Story & About Us View:
@@ -160,11 +167,15 @@ def about_view(request):
 about = about_view
 
 # 5. Product Detail Page
+@ensure_csrf_cookie
 def product_detail(request, code=None):
     product = None
     target_code = code or request.GET.get('id') or request.GET.get('code')
     if target_code:
-        product = Product.objects.filter(code=target_code, is_active=True).first()
+        product = Product.objects.filter(
+            code=target_code,
+            is_active=True
+        ).select_related('category', 'subcategory').prefetch_related('product_images').first()
     product_json = json.dumps(product.to_dict()) if product else 'null'
     return render(request, 'product-detail.html', {
         'product': product,
@@ -173,6 +184,7 @@ def product_detail(request, code=None):
     })
 
 # 6. Contact & Customer Support Page
+@ensure_csrf_cookie
 def contact(request):
     if request.method == 'POST':
         is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.content_type == 'application/json' or 'application/json' in request.META.get('HTTP_ACCEPT', '') or request.POST.get('ajax') == '1'
@@ -239,14 +251,16 @@ def contact(request):
 
 
 # 7. Dynamic Category Page Handler (Auto-generates page for any admin-created category)
+@ensure_csrf_cookie
 def category_view(request, slug):
     clean_slug = slug.lower().replace('.html', '').strip()
     category = get_object_or_404(Category, slug=clean_slug, is_active=True)
     
     # Query products assigned to this category or tagged with slug
-    products = Product.objects.filter(category=category, is_active=True)
+    base_qs = Product.objects.filter(is_active=True).select_related('category', 'subcategory').prefetch_related('product_images')
+    products = base_qs.filter(category=category)
     if not products.exists():
-        products = Product.objects.filter(tag__icontains=clean_slug, is_active=True)
+        products = base_qs.filter(tag__icontains=clean_slug)
     
     context = {
         'category': category,
@@ -258,12 +272,12 @@ def category_view(request, slug):
 
 # 8. Dynamic Products JSON & JavaScript Engine (Syncs DB products to live frontend)
 def api_products_json(request):
-    products = Product.objects.filter(is_active=True)
+    products = Product.objects.filter(is_active=True).select_related('category', 'subcategory').prefetch_related('product_images')
     data = {p.code: p.to_dict() for p in products}
     return JsonResponse(data)
 
 def dynamic_products_js(request):
-    products = Product.objects.filter(is_active=True)
+    products = Product.objects.filter(is_active=True).select_related('category', 'subcategory').prefetch_related('product_images')
     data = {p.code: p.to_dict() for p in products}
     js_content = f"window.PRODUCTS_DATA = Object.assign(window.PRODUCTS_DATA || {{}}, {json.dumps(data)});"
     return HttpResponse(js_content, content_type="application/javascript")

@@ -33,7 +33,9 @@ urlpatterns = [
     path('api/reset-password/submit/', views.api_reset_password_submit, name='api_reset_password_submit'),
 
 
-    # Checkout & Orders APIs
+    # Checkout, Coupon, Newsletter & Orders APIs
+    path('api/coupon/validate/', views.api_validate_coupon, name='api_validate_coupon'),
+    path('api/newsletter/subscribe/', views.api_newsletter_subscribe, name='api_newsletter_subscribe'),
     path('api/checkout/', views.api_checkout, name='api_checkout'),
     path('api/payment/create-order/', views.api_create_razorpay_order, name='api_create_razorpay_order'),
     path('api/payment/verify/', views.api_verify_payment, name='api_verify_payment'),

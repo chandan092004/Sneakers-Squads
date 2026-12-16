@@ -48,6 +48,15 @@ if (!window.getRelatedProducts) {
   };
 }
 
+function escapeProductHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   initProductDetailPage();
 });
@@ -68,7 +77,11 @@ function initProductDetailPage() {
     productId = window.DJANGO_PRODUCT_CODE;
   }
 
-  productId = productId || 'm9';
+  if (!productId && window.PRODUCTS_DATA) {
+    const firstKey = Object.keys(window.PRODUCTS_DATA)[0];
+    if (firstKey) productId = firstKey;
+  }
+  productId = productId || '';
   const paramColor = urlParams.get('color');
   
   // Lookup product from Django server context or global data store
@@ -754,14 +767,19 @@ function initProductReviews(productId) {
       }
 
       try {
+        const csrfMatch = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+        const csrfToken = csrfMatch ? decodeURIComponent(csrfMatch[1]) : '';
         const response = await fetch('/api/reviews/submit/', {
           method: 'POST',
           credentials: 'include',
+          headers: {
+            'X-CSRFToken': csrfToken
+          },
           body: formData
         });
         const res = await response.json();
 
-        if (res.success) {
+        if (response.ok && res.success) {
           showToastNotification('🔥 ' + res.message);
           reviewForm.reset();
           if (dropzonePreview) dropzonePreview.style.display = 'none';
@@ -771,14 +789,11 @@ function initProductReviews(productId) {
           // Refresh reviews list
           loadProductReviews(productId);
         } else {
-          alert(res.message || 'Could not post review. Please check all fields.');
+          showToastNotification(res.message || 'Could not post review. Please check all fields.');
         }
       } catch (err) {
         console.error('Error submitting review:', err);
-        showToastNotification('Review recorded successfully! 🔥');
-        reviewForm.reset();
-        if (formContainer) formContainer.style.display = 'none';
-        loadProductReviews(productId);
+        showToastNotification('⚠️ Unable to submit review right now. Please try again.');
       } finally {
         if (submitBtn) {
           submitBtn.disabled = false;
@@ -868,22 +883,16 @@ function createReviewCardElement(rev) {
   const card = document.createElement('div');
   card.className = 'review-card';
 
-  const initial = (rev.user_name || 'V')[0].toUpperCase();
-  const dateStr = rev.created_at || 'Just now';
+  const displayName = rev.userName || rev.user_name || 'Squad Member';
+  const initial = escapeProductHtml((displayName[0] || 'S').toUpperCase());
+  const dateStr = escapeProductHtml(rev.date || rev.created_at || 'Just now');
+  const isVerified = rev.isVerified !== undefined ? Boolean(rev.isVerified) : Boolean(rev.is_verified_buyer);
+  const imgSrc = rev.image || rev.review_image || '';
+  const ratingVal = Math.min(5, Math.max(1, parseInt(rev.rating || 5, 10) || 5));
 
   let starsHtml = '';
   for (let i = 1; i <= 5; i++) {
-    starsHtml += (i <= rev.rating) ? '<i class="fa-solid fa-star"></i>' : '<i class="fa-regular fa-star"></i>';
-  }
-
-  let photoHtml = '';
-  if (rev.review_image) {
-    photoHtml = `
-      <div class="review-attached-photo" onclick="openPhotoLightbox('${rev.review_image}', '${rev.user_name}\'s On-Feet Sneaker Shot')">
-        <img src="${rev.review_image}" alt="Customer Sneaker Photo">
-        <span class="review-photo-tag"><i class="fa-solid fa-camera"></i> On-Feet</span>
-      </div>
-    `;
+    starsHtml += (i <= ratingVal) ? '<i class="fa-solid fa-star"></i>' : '<i class="fa-regular fa-star"></i>';
   }
 
   card.innerHTML = `
@@ -892,8 +901,8 @@ function createReviewCardElement(rev) {
         <div class="review-avatar">${initial}</div>
         <div class="review-user-meta">
           <h4>
-            ${rev.user_name}
-            ${rev.is_verified_buyer ? '<span class="verified-buyer-badge"><i class="fa-solid fa-circle-check"></i> Verified Buyer</span>' : ''}
+            ${escapeProductHtml(displayName)}
+            ${isVerified ? '<span class="verified-buyer-badge"><i class="fa-solid fa-circle-check"></i> Verified Buyer</span>' : ''}
           </h4>
           <span class="review-date">${dateStr}</span>
         </div>
@@ -902,10 +911,28 @@ function createReviewCardElement(rev) {
         ${starsHtml}
       </div>
     </div>
-    <h4 class="review-headline">${rev.title || 'Verified Drop Review 🔥'}</h4>
-    <p class="review-body-text">${rev.comment}</p>
-    ${photoHtml}
+    <h4 class="review-headline">${escapeProductHtml(rev.title || 'Verified Drop Review 🔥')}</h4>
+    <p class="review-body-text">${escapeProductHtml(rev.comment || '')}</p>
   `;
+
+  if (imgSrc) {
+    const photoWrap = document.createElement('div');
+    photoWrap.className = 'review-attached-photo';
+    const imgEl = document.createElement('img');
+    imgEl.src = imgSrc;
+    imgEl.alt = 'Customer Sneaker Photo';
+    const tagSpan = document.createElement('span');
+    tagSpan.className = 'review-photo-tag';
+    tagSpan.innerHTML = '<i class="fa-solid fa-camera"></i> On-Feet';
+    photoWrap.appendChild(imgEl);
+    photoWrap.appendChild(tagSpan);
+    photoWrap.addEventListener('click', () => {
+      if (typeof window.openPhotoLightbox === 'function') {
+        window.openPhotoLightbox(imgSrc, `${displayName}'s On-Feet Sneaker Shot`);
+      }
+    });
+    card.appendChild(photoWrap);
+  }
 
   return card;
 }

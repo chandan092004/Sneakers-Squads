@@ -3,7 +3,7 @@ from django.contrib.auth.models import User
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 import uuid
-import random
+import secrets
 from django.utils import timezone
 from datetime import timedelta
 
@@ -48,12 +48,9 @@ class UserProfile(models.Model):
 @receiver(post_save, sender=User)
 def create_or_save_user_profile(sender, instance, created, **kwargs):
     if created:
-        UserProfile.objects.create(user=instance)
-    else:
-        if hasattr(instance, 'profile'):
-            instance.profile.save()
-        else:
-            UserProfile.objects.create(user=instance)
+        UserProfile.objects.get_or_create(user=instance)
+    elif not hasattr(instance, 'profile'):
+        UserProfile.objects.get_or_create(user=instance)
 
 
 class UserAddress(models.Model):
@@ -96,7 +93,7 @@ class UserAddress(models.Model):
 
 class WishlistItem(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='wishlist_items')
-    product_id = models.CharField(max_length=50)
+    product_id = models.CharField(max_length=50, db_index=True)
     product_name = models.CharField(max_length=200, blank=True, null=True)
     product_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     product_image = models.CharField(max_length=500, blank=True, null=True)
@@ -116,6 +113,7 @@ class PasswordResetToken(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='reset_tokens')
     token = models.CharField(max_length=100, unique=True, default=uuid.uuid4)
     otp_code = models.CharField(max_length=6, blank=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     is_used = models.BooleanField(default=False)
 
@@ -125,15 +123,19 @@ class PasswordResetToken(models.Model):
 
     def save(self, *args, **kwargs):
         if not self.otp_code:
-            self.otp_code = str(random.randint(100000, 999999))
+            self.otp_code = str(100000 + secrets.randbelow(900000))
         super().save(*args, **kwargs)
 
     def is_valid(self, max_minutes=10):
-        # OTP token strictly valid for 10 minutes (5-10 min requirement)
-        return not self.is_used and (timezone.now() - self.created_at) < timedelta(minutes=max_minutes)
+        # OTP token strictly valid for 10 minutes and max 5 failed verification attempts
+        return (
+            not self.is_used
+            and self.attempts < 5
+            and (timezone.now() - self.created_at) < timedelta(minutes=max_minutes)
+        )
 
     def __str__(self):
-        return f"Reset Token for {self.user.username} (OTP: {self.otp_code})"
+        return f"Reset Token for {self.user.username}"
 
 
 class Order(models.Model):
@@ -154,7 +156,7 @@ class Order(models.Model):
     user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='orders')
     order_id = models.CharField(max_length=50, unique=True, blank=True)
     full_name = models.CharField(max_length=150)
-    email = models.EmailField(blank=True, default='')
+    email = models.EmailField(blank=True, default='', db_index=True)
     phone = models.CharField(max_length=20)
     street_address = models.TextField()
     city = models.CharField(max_length=100)
@@ -165,11 +167,11 @@ class Order(models.Model):
     shipping_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     
     payment_method = models.CharField(max_length=30, choices=PAYMENT_METHOD_CHOICES, default='COD')
-    payment_status = models.CharField(max_length=20, default='Pending')
-    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='CONFIRMED')
+    payment_status = models.CharField(max_length=20, default='Pending', db_index=True)
+    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='CONFIRMED', db_index=True)
     
     # Razorpay / Payment Gateway Audit Fields
-    razorpay_order_id = models.CharField(max_length=100, blank=True, null=True)
+    razorpay_order_id = models.CharField(max_length=100, blank=True, null=True, db_index=True)
     razorpay_payment_id = models.CharField(max_length=100, blank=True, null=True)
     razorpay_signature = models.CharField(max_length=255, blank=True, null=True)
     invoice_number = models.CharField(max_length=50, blank=True, null=True)
@@ -178,7 +180,7 @@ class Order(models.Model):
     tracking_number = models.CharField(max_length=100, blank=True, null=True)
     estimated_delivery = models.CharField(max_length=100, blank=True, null=True)
     
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -191,11 +193,17 @@ class Order(models.Model):
 
     def save(self, *args, **kwargs):
         if not self.order_id:
-            self.order_id = f"SQUAD-{random.randint(10000, 99999)}"
+            for _ in range(10):
+                candidate = f"SQUAD-{10000 + secrets.randbelow(90000)}"
+                if not Order.objects.filter(order_id=candidate).exists():
+                    self.order_id = candidate
+                    break
+            if not self.order_id:
+                self.order_id = f"SQUAD-{uuid.uuid4().hex[:8].upper()}"
         if not self.tracking_number:
-            self.tracking_number = f"BD-{random.randint(10000000, 99999999)}"
+            self.tracking_number = f"BD-{10000000 + secrets.randbelow(90000000)}"
         if not self.invoice_number:
-            self.invoice_number = f"INV-{timezone.now().strftime('%Y%m')}-{random.randint(1000, 9999)}"
+            self.invoice_number = f"INV-{timezone.now().strftime('%Y%m')}-{1000 + secrets.randbelow(9000)}"
         if not self.estimated_delivery:
             est_date = (timezone.now() + timedelta(days=4)).strftime("%d %b %Y")
             self.estimated_delivery = est_date
@@ -232,7 +240,7 @@ class Order(models.Model):
 
 class OrderItem(models.Model):
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name='items')
-    product_id = models.CharField(max_length=50)
+    product_id = models.CharField(max_length=50, db_index=True)
     product_name = models.CharField(max_length=200)
     product_price = models.DecimalField(max_digits=10, decimal_places=2)
     quantity = models.PositiveIntegerField(default=1)
@@ -356,10 +364,10 @@ class Product(models.Model):
     reviews_count = models.PositiveIntegerField(default=24, blank=True)
     stock_quantity = models.PositiveIntegerField(default=20, help_text="Stock quantity available")
     
-    is_in_stock = models.BooleanField(default=True, help_text="In Stock status")
-    is_featured = models.BooleanField(default=False, help_text="Feature on Home Page")
-    is_trending = models.BooleanField(default=False, help_text="Highlight as trending drop")
-    is_active = models.BooleanField(default=True, help_text="Visible in store")
+    is_in_stock = models.BooleanField(default=True, db_index=True, help_text="In Stock status")
+    is_featured = models.BooleanField(default=False, db_index=True, help_text="Feature on Home Page")
+    is_trending = models.BooleanField(default=False, db_index=True, help_text="Highlight as trending drop")
+    is_active = models.BooleanField(default=True, db_index=True, help_text="Visible in store")
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -410,11 +418,11 @@ class Product(models.Model):
                 self.image = self.image_url
             if not self.main_image:
                 self.main_image = self.image_url
-        elif self.main_image:
+        elif self.main_image and self.main_image != '/static/img/shoe-1.jpg':
             self.image_url = self.main_image
             if not self.image:
                 self.image = self.main_image
-        elif self.image:
+        elif self.image and self.image != '/static/img/shoe-1.jpg':
             self.image_url = self.image
             if not self.main_image:
                 self.main_image = self.image
@@ -442,7 +450,12 @@ class Product(models.Model):
         return 0
 
     def get_gallery_list(self):
-        images = [self.main_image]
+        hero = self.primary_image_url
+        images = [hero] if hero else []
+        for pi in self.product_images.all():
+            u = pi.image.url if pi.image else pi.image_url
+            if u and u not in images:
+                images.append(u)
         if self.gallery_images:
             for line in self.gallery_images.replace(',', '\n').split('\n'):
                 cleaned = line.strip()
@@ -519,9 +532,10 @@ class Product(models.Model):
     def primary_image_url(self):
         """
         Guarantees retrieval of one strictly unique hero image for card rendering.
-        Checks relational ProductImage first, then local image_file, then image_url.
+        Uses prefetched product_images cache in Python to avoid N+1 SQL queries.
         """
-        pri = self.product_images.filter(is_primary=True).first() or self.product_images.first()
+        imgs = list(self.product_images.all())
+        pri = next((img for img in imgs if img.is_primary), None) or (imgs[0] if imgs else None)
         if pri:
             return pri.image.url if pri.image else pri.image_url
         if self.image_file:
@@ -592,11 +606,11 @@ class ContactMessage(models.Model):
     subject = models.CharField(max_length=250, blank=True, null=True, help_text="Subject / Short Topic")
     message = models.TextField(help_text="Inquiry or issue details from customer")
     
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='NEW')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='NEW', db_index=True)
     admin_reply = models.TextField(blank=True, null=True, help_text="Internal Admin notes or resolution reply")
     
     user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='contact_messages')
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -626,8 +640,8 @@ class ProductReview(models.Model):
     comment = models.TextField(help_text="Detailed review comments")
     review_image = models.FileField(upload_to='review_photos/', blank=True, null=True, help_text="Customer photo of sneaker")
     is_verified_buyer = models.BooleanField(default=True, help_text="Display Verified Buyer Squad Badge")
-    is_approved = models.BooleanField(default=True, help_text="Check to make visible on live store")
-    created_at = models.DateTimeField(auto_now_add=True)
+    is_approved = models.BooleanField(default=True, db_index=True, help_text="Check to make visible on live store")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -665,6 +679,20 @@ class ProductReview(models.Model):
             'isVerified': self.is_verified_buyer,
             'date': self.created_at.strftime("%d %b %Y")
         }
+
+
+class NewsletterSubscriber(models.Model):
+    email = models.EmailField(unique=True, db_index=True)
+    is_active = models.BooleanField(default=True)
+    subscribed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-subscribed_at']
+        verbose_name = 'Newsletter Subscriber'
+        verbose_name_plural = 'Newsletter Subscribers'
+
+    def __str__(self):
+        return self.email
 
 
 
