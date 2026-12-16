@@ -768,7 +768,7 @@ function initProductReviews(productId) {
 
       try {
         const csrfMatch = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
-        const csrfToken = csrfMatch ? decodeURIComponent(csrfMatch[1]) : '';
+        const csrfToken = csrfMatch ? decodeURIComponent(csrfMatch[1]) : (window.CSRF_TOKEN && window.CSRF_TOKEN !== 'NOTPROVIDED' ? window.CSRF_TOKEN : '');
         const response = await fetch('/api/reviews/submit/', {
           method: 'POST',
           credentials: 'include',

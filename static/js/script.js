@@ -346,7 +346,10 @@ function getCsrfCookie(name = 'csrftoken') {
       }
     }
   }
-  return cookieValue;
+  if (!cookieValue && name === 'csrftoken' && window.CSRF_TOKEN && window.CSRF_TOKEN !== 'NOTPROVIDED') {
+    return window.CSRF_TOKEN;
+  }
+  return cookieValue || '';
 }
 
 function initCheckoutModal() {

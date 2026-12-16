@@ -31,7 +31,8 @@
     } catch(e) {}
   })();
 
-  // Global Django User State
+  // Global Django User State & CSRF Fallback
+  window.CSRF_TOKEN = "{{ csrf_token }}";
   window.DJANGO_USER = {
     isAuthenticated: {{ request.user.is_authenticated|yesno:"true,false" }},
     username: "{{ request.user.username|default:'' }}",

@@ -245,6 +245,17 @@ class SneakerSquadFullStackTests(TestCase):
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password('NewStrongPass9'))
 
+        # Verify SMTP failure returns 502 with email_sent=False rather than false success
+        with patch('accounts.views.EmailMultiAlternatives.send', side_effect=OSError('SMTP unreachable')):
+            fail_resp = self.client.post(
+                '/accounts/api/forgot-password/',
+                data=json.dumps({'identifier': self.other_user.email}),
+                content_type='application/json',
+            )
+            self.assertEqual(fail_resp.status_code, 502)
+            self.assertFalse(fail_resp.json()['success'])
+            self.assertFalse(fail_resp.json()['email_sent'])
+
     def test_wishlist_and_addresses(self):
         self.client.force_login(self.user)
         toggle_resp = self.client.post(

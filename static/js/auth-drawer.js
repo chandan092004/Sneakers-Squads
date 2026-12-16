@@ -21,7 +21,10 @@
         }
       }
     }
-    return cookieValue;
+    if (!cookieValue && name === 'csrftoken' && window.CSRF_TOKEN && window.CSRF_TOKEN !== 'NOTPROVIDED') {
+      return window.CSRF_TOKEN;
+    }
+    return cookieValue || '';
   }
 
   function setupAuthDrawer() {
@@ -463,7 +466,7 @@
             body: JSON.stringify({ email: email, identifier: email })
           });
           const data = await res.json();
-          if (data.success) {
+          if (res.ok && data.success && data.email_sent !== false) {
             if (data.token) {
               document.getElementById('otp-hidden-token').value = data.token;
             }
@@ -673,14 +676,14 @@
             body: JSON.stringify({ email: identifier, identifier: identifier })
           });
           const data = await res.json();
-          if (data.success) {
+          if (res.ok && data.success && data.email_sent !== false) {
             document.getElementById('otp-hidden-identifier').value = identifier;
             document.getElementById('otp-hidden-token').value = data.token || '';
             showView('otp');
 
             const otpInstr = document.getElementById('otp-instruction-text');
             if (otpInstr) {
-              otpInstr.innerHTML = `OTP sent to your email (<strong>${data.masked_email || identifier}</strong>).`;
+              otpInstr.innerHTML = `OTP sent to your email (<strong>${data.masked_email || identifier}</strong>). Please also check Spam/Promotions if not in Primary.`;
             }
 
             showAlert(`<i class="fa-solid fa-circle-check"></i> OTP sent to your email (${data.masked_email || identifier})! Valid for 10 minutes.`, true);
@@ -694,7 +697,7 @@
               }
             }, 200);
           } else {
-            showAlert(data.message || 'No registered account found with this email.');
+            showAlert(data.message || 'Unable to send OTP to this email.');
           }
         } catch (err) {
           showAlert('Unable to send verification OTP. Please try again.');

@@ -1276,7 +1276,7 @@
           body: JSON.stringify({ email: userEmail, identifier: userEmail })
         });
         const data = await res.json();
-        if (data.success) {
+        if (res.ok && data.success && data.email_sent !== false) {
           document.getElementById('dash-otp-token').value = data.token || '';
           const targetEl = document.getElementById('dash-otp-target-email');
           if (targetEl) targetEl.textContent = data.masked_email || userEmail;
@@ -1602,7 +1602,10 @@
           }
         }
       }
-      return cookieValue;
+      if (!cookieValue && name === 'csrftoken' && window.CSRF_TOKEN && window.CSRF_TOKEN !== 'NOTPROVIDED') {
+        return window.CSRF_TOKEN;
+      }
+      return cookieValue || '';
     }
   </script>
 </body>
