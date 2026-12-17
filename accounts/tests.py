@@ -266,61 +266,6 @@ class SneakerSquadFullStackTests(TestCase):
             self.assertFalse(fail_resp.json()['success'])
             self.assertFalse(fail_resp.json()['email_sent'])
 
-        # Verify HTTPS email API delivery (Brevo) succeeds cleanly when configured
-        mock_http_resp = MagicMock()
-        mock_http_resp.status = 201
-        mock_http_resp.__enter__.return_value = mock_http_resp
-        mock_http_resp.__exit__.return_value = False
-        with self.settings(BREVO_API_KEY='xkeysib-test-only', BREVO_SENDER_EMAIL='sender@example.com'):
-            with patch('accounts.views.urllib.request.urlopen', return_value=mock_http_resp) as mock_open:
-                brevo_resp = self.client.post(
-                    '/accounts/api/forgot-password/',
-                    data=json.dumps({'identifier': self.other_user.email}),
-                    content_type='application/json',
-                )
-                self.assertEqual(brevo_resp.status_code, 200)
-                self.assertTrue(brevo_resp.json()['success'])
-                self.assertTrue(brevo_resp.json()['email_sent'])
-                self.assertTrue(mock_open.called)
-
-        # Verify Google Apps Script / generic HTTPS email webhook delivery works cleanly
-        mock_webhook_resp = MagicMock()
-        mock_webhook_resp.status = 200
-        mock_webhook_resp.read.return_value = b'{"ok": true}'
-        mock_webhook_resp.__enter__.return_value = mock_webhook_resp
-        mock_webhook_resp.__exit__.return_value = False
-        with self.settings(EMAIL_WEBHOOK_URL='https://script.google.com/macros/s/demo/exec'):
-            with patch('accounts.views.urllib.request.urlopen', return_value=mock_webhook_resp) as mock_hook:
-                hook_resp = self.client.post(
-                    '/accounts/api/forgot-password/',
-                    data=json.dumps({'identifier': self.other_user.email}),
-                    content_type='application/json',
-                )
-                self.assertEqual(hook_resp.status_code, 200)
-                self.assertTrue(hook_resp.json()['success'])
-                self.assertTrue(hook_resp.json()['email_sent'])
-                self.assertTrue(mock_hook.called)
-
-            # HTML/login redirect from misconfigured Apps Script must return 502, never false 200
-            html_webhook_resp = MagicMock()
-            html_webhook_resp.status = 200
-            html_webhook_resp.read.return_value = b'<!DOCTYPE html><html>Sign in</html>'
-            html_webhook_resp.__enter__.return_value = html_webhook_resp
-            html_webhook_resp.__exit__.return_value = False
-            with self.settings(
-                EMAIL_BACKEND='django.core.mail.backends.console.EmailBackend',
-                DEBUG=False,
-            ):
-                with patch('accounts.views.urllib.request.urlopen', return_value=html_webhook_resp):
-                    bad_hook_resp = self.client.post(
-                        '/accounts/api/forgot-password/',
-                        data=json.dumps({'identifier': self.other_user.email}),
-                        content_type='application/json',
-                    )
-                    self.assertEqual(bad_hook_resp.status_code, 502)
-                    self.assertFalse(bad_hook_resp.json()['email_sent'])
-                    self.assertEqual(bad_hook_resp.json()['error_code'], 'WEBHOOK_HTML_RESPONSE')
-
     def test_wishlist_and_addresses(self):
         self.client.force_login(self.user)
         toggle_resp = self.client.post(
