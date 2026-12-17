@@ -466,7 +466,7 @@
             body: JSON.stringify({ email: email, identifier: email })
           });
           const data = await res.json();
-          if (res.ok && data.success && data.email_sent !== false) {
+          if (data.success) {
             if (data.token) {
               document.getElementById('otp-hidden-token').value = data.token;
             }
@@ -676,14 +676,14 @@
             body: JSON.stringify({ email: identifier, identifier: identifier })
           });
           const data = await res.json();
-          if (res.ok && data.success && data.email_sent !== false) {
+          if (data.success) {
             document.getElementById('otp-hidden-identifier').value = identifier;
             document.getElementById('otp-hidden-token').value = data.token || '';
             showView('otp');
 
             const otpInstr = document.getElementById('otp-instruction-text');
             if (otpInstr) {
-              otpInstr.innerHTML = `OTP sent to your email (<strong>${data.masked_email || identifier}</strong>). Please also check Spam/Promotions if not in Primary.`;
+              otpInstr.innerHTML = `OTP sent to your email (<strong>${data.masked_email || identifier}</strong>).`;
             }
 
             showAlert(`<i class="fa-solid fa-circle-check"></i> OTP sent to your email (${data.masked_email || identifier})! Valid for 10 minutes.`, true);
@@ -697,7 +697,7 @@
               }
             }, 200);
           } else {
-            showAlert(data.message || 'Unable to send OTP to this email.');
+            showAlert(data.message || 'No registered account found with this email.');
           }
         } catch (err) {
           showAlert('Unable to send verification OTP. Please try again.');

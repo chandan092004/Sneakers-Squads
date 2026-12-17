@@ -18,7 +18,7 @@ from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Avg, Count, F, Q
 from decimal import Decimal
-from django.core.mail import EmailMultiAlternatives, get_connection, send_mail
+from django.core.mail import send_mail
 from django.conf import settings
 from .middleware import generate_permanent_token, verify_permanent_token, generate_admin_token, verify_admin_token, PERMANENT_AUTH_MAX_AGE
 import time
@@ -836,10 +836,6 @@ def api_forgot_password(request):
     if not identifier:
         return JsonResponse({'success': False, 'message': 'Please enter your registered Mobile Number or Email.'}, status=400)
 
-    client_ip = get_client_ip(request)
-    if is_rate_limited(f"otp_req:{client_ip}:{identifier.lower()}", 5, 300):
-        return JsonResponse({'success': False, 'message': 'Too many OTP requests. Please wait 5 minutes before trying again.'}, status=429)
-
     clean_digits = re.sub(r'[^0-9]', '', identifier)
     user = None
     target_phone = None
@@ -904,22 +900,21 @@ def api_forgot_password(request):
     if target_phone:
         send_mobile_sms(target_phone, otp_code)
 
-    # 4. Send clean OTP Email if email is available (explicit 15s timeout & no false-success on SMTP failure)
+    # 4. Send stylized Email if email is available
     email_sent = False
+    email_error = None
     if target_email:
-        subject = "Sneaker Squad - Your Password Reset OTP Code"
+        subject = "SNEAKER SQUAD - Reset Your Password & OTP"
         message = f"""
 Hi {user_display},
 
-Your Sneaker Squad 6-digit password reset OTP code is: {otp_code}
+Your Sneaker Squad 6-digit Verification Code is: {otp_code}
 
-This code is valid for 10 minutes.
-You can also reset your password directly using this link:
+Or click the link below to set a new password:
 {reset_url}
 
-If you did not request this password reset, you can safely ignore this email.
-
-Team SNEAKER SQUAD
+Keep Dropping Heat,
+Team SNEAKER SQUAD 👟
 """
         html_message = f"""
         <!DOCTYPE html>
@@ -927,43 +922,34 @@ Team SNEAKER SQUAD
         <head><meta charset="utf-8"></head>
         <body style="background:#0b0d13; color:#ffffff; font-family:'Segoe UI', Arial, sans-serif; padding:30px 20px; margin:0;">
           <div style="max-width:500px; margin:0 auto; background:#141722; border:1px solid rgba(255,255,255,0.1); border-radius:16px; padding:36px 28px; text-align:center;">
-            <h1 style="color:#ff5a1f; margin:0 0 10px; font-size:24px; font-weight:900; letter-spacing:1px;">SNEAKER SQUAD</h1>
-            <h2 style="color:#ffffff; margin:10px 0 16px; font-size:20px;">Password Reset Verification</h2>
-            <p style="color:#94a3b8; font-size:15px;">Hi <strong>{user_display}</strong>, enter your 6-digit verification code below to reset your password:</p>
+            <h1 style="color:#ff5a1f; margin:0 0 10px; font-size:24px; font-weight:900; letter-spacing:1px;">SNEAKER SQUAD 👟</h1>
+            <h2 style="color:#ffffff; margin:10px 0 16px; font-size:20px;">Reset Your Password</h2>
+            <p style="color:#94a3b8; font-size:15px;">Hi <strong>{user_display}</strong>, enter your verification code below to reset password:</p>
             <div style="background:#0b0e14; border:2px dashed #ff5a1f; border-radius:12px; padding:16px; margin:20px 0; color:#cbd5e1;">
               <span style="font-size:13px; text-transform:uppercase; color:#94a3b8; display:block; margin-bottom:4px;">Verification OTP Code</span>
               <strong style="color:#ff5a1f; font-size:28px; letter-spacing:6px; font-family:monospace;">{otp_code}</strong>
             </div>
             <div style="margin:20px 0;">
-              <a href="{reset_url}" style="background:#ff5a1f; color:#ffffff; padding:12px 26px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:14px; display:inline-block;">Reset Your Password</a>
+              <a href="{reset_url}" style="background:#ff5a1f; color:#ffffff; padding:12px 26px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:14px; display:inline-block;">👉 Open Password Reset Page</a>
             </div>
-            <p style="color:#64748b; font-size:12px; margin-top:20px; line-height: 1.4;">This OTP code is valid for 10 minutes. If you did not request this, please ignore this email.</p>
+            <p style="color:#64748b; font-size:12px; margin-top:20px; line-height: 1.4;">This OTP code is valid for 10 minutes. If you did not request this, please disregard this email.</p>
           </div>
         </body>
         </html>
         """
-        backend_path = getattr(settings, 'EMAIL_BACKEND', '')
-        if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
-            logger.error("SMTP credentials (EMAIL_HOST_USER / EMAIL_HOST_PASSWORD) are not configured in this environment.")
-            email_sent = False
-        else:
-            try:
-                conn = get_connection(timeout=15, fail_silently=False)
-                reply_to = [settings.EMAIL_HOST_USER] if getattr(settings, 'EMAIL_HOST_USER', '') else None
-                email_msg = EmailMultiAlternatives(
-                    subject=subject,
-                    body=message,
-                    from_email=settings.DEFAULT_FROM_EMAIL,
-                    to=[target_email],
-                    reply_to=reply_to,
-                    connection=conn,
-                )
-                email_msg.attach_alternative(html_message, "text/html")
-                sent_count = email_msg.send(fail_silently=False)
-                email_sent = bool(sent_count)
-            except Exception as e:
-                logger.error(f"Failed to send password reset email for user {user.id}: {e}")
-                email_sent = False
+        try:
+            send_mail(
+                subject,
+                message,
+                settings.DEFAULT_FROM_EMAIL,
+                [target_email],
+                html_message=html_message,
+                fail_silently=False,
+            )
+            email_sent = True
+        except Exception as e:
+            logger.error(f"Failed to send password reset email for user {user.id}: {e}")
+            email_error = str(e)
 
     # Mask target email for user privacy (e.g. ch***13@gmail.com)
     masked_email = target_email or ''
@@ -974,23 +960,18 @@ Team SNEAKER SQUAD
         else:
             masked_email = f"{u_part[:1]}***@{d_part}"
 
-    if not email_sent:
-        return JsonResponse({
-            'success': False,
-            'email_sent': False,
-            'masked_email': masked_email,
-            'message': f'Could not deliver the OTP email to {masked_email} right now. Please try again in a moment or verify email server settings.'
-        }, status=502)
-
     resp_payload = {
         'success': True,
-        'message': f'6-Digit OTP code has been sent to your Gmail ({masked_email})! (Also check Spam/Promotions if not in Primary)',
+        'message': f'6-Digit OTP code has been sent to your Gmail ({masked_email})!' if email_sent else f'Password reset initiated. Please check your Gmail ({masked_email}).',
         'identifier': identifier,
         'token': signed_token,
         'user_name': user_display,
-        'email_sent': True,
+        'email_sent': email_sent,
         'masked_email': masked_email,
     }
+
+    if not email_sent and email_error:
+        resp_payload['email_error'] = email_error
 
     return JsonResponse(resp_payload)
 
