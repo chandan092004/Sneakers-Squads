@@ -111,16 +111,26 @@ def _send_email_via_https_api(to_email, subject, text_body, html_body):
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 resp_text = resp.read().decode('utf-8', errors='replace')
-                if 200 <= getattr(resp, 'status', 200) < 300:
-                    try:
-                        parsed = json.loads(resp_text) if resp_text.strip().startswith('{') else {}
-                        if parsed.get('ok') is False or parsed.get('error'):
-                            logger.error(f"Email webhook returned error: {resp_text[:200]}")
-                            return False, 'WEBHOOK_REJECTED'
-                    except Exception:
-                        pass
-                    return True, ''
-                return False, f"WEBHOOK_HTTP_{getattr(resp, 'status', 'ERR')}"
+                status_code = getattr(resp, 'status', 200)
+                if 200 <= status_code < 300:
+                    stripped = resp_text.strip()
+                    lower_head = stripped[:200].lower()
+                    if lower_head.startswith('<!doctype') or lower_head.startswith('<html'):
+                        logger.error(f"Email webhook returned HTML instead of JSON (check Apps Script 'Who has access: Anyone' and /exec URL): {stripped[:180]}")
+                        return False, 'WEBHOOK_HTML_RESPONSE'
+                    if stripped.startswith('{'):
+                        try:
+                            parsed = json.loads(stripped)
+                        except Exception:
+                            logger.error(f"Email webhook returned invalid JSON: {stripped[:180]}")
+                            return False, 'WEBHOOK_INVALID_JSON'
+                        if parsed.get('ok') is True:
+                            return True, ''
+                        logger.error(f"Email webhook rejected request: {stripped[:200]}")
+                        return False, 'WEBHOOK_REJECTED'
+                    logger.error(f"Email webhook returned unexpected non-JSON response: {stripped[:180]}")
+                    return False, 'WEBHOOK_UNEXPECTED_RESPONSE'
+                return False, f"WEBHOOK_HTTP_{status_code}"
         except urllib.error.HTTPError as e:
             logger.error(f"Email webhook HTTP error {e.code}")
             return False, f"WEBHOOK_HTTP_{e.code}"

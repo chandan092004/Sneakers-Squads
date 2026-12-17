@@ -301,6 +301,26 @@ class SneakerSquadFullStackTests(TestCase):
                 self.assertTrue(hook_resp.json()['email_sent'])
                 self.assertTrue(mock_hook.called)
 
+            # HTML/login redirect from misconfigured Apps Script must return 502, never false 200
+            html_webhook_resp = MagicMock()
+            html_webhook_resp.status = 200
+            html_webhook_resp.read.return_value = b'<!DOCTYPE html><html>Sign in</html>'
+            html_webhook_resp.__enter__.return_value = html_webhook_resp
+            html_webhook_resp.__exit__.return_value = False
+            with self.settings(
+                EMAIL_BACKEND='django.core.mail.backends.console.EmailBackend',
+                DEBUG=False,
+            ):
+                with patch('accounts.views.urllib.request.urlopen', return_value=html_webhook_resp):
+                    bad_hook_resp = self.client.post(
+                        '/accounts/api/forgot-password/',
+                        data=json.dumps({'identifier': self.other_user.email}),
+                        content_type='application/json',
+                    )
+                    self.assertEqual(bad_hook_resp.status_code, 502)
+                    self.assertFalse(bad_hook_resp.json()['email_sent'])
+                    self.assertEqual(bad_hook_resp.json()['error_code'], 'WEBHOOK_HTML_RESPONSE')
+
     def test_wishlist_and_addresses(self):
         self.client.force_login(self.user)
         toggle_resp = self.client.post(
