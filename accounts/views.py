@@ -6,6 +6,7 @@ import logging
 import secrets
 import hashlib
 import hmac
+import base64
 import urllib.request
 import urllib.error
 from django.shortcuts import render, redirect, get_object_or_404
@@ -78,6 +79,96 @@ def is_rate_limited(bucket_key, limit, window_seconds):
 RESET_OTP_SALT = 'squad_otp_reset_salt_v3'
 RESET_VERIFIED_SALT = 'squad_otp_verified_salt_v3'
 RESET_EMAIL_LINK_SALT = 'squad_email_link_salt_v1'
+
+
+def _send_email_via_fast_api(to_email, subject, text_body, html_body):
+    """
+    Tries fast HTTPS transactional email providers (Resend -> Mailjet) first for
+    1-3 second delivery on serverless hosts. Returns (True, ''), (False, err_code),
+    or (None, '') if neither is configured.
+    """
+    last_err = ''
+    resend_key = (getattr(settings, 'RESEND_API_KEY', '') or '').strip()
+    if resend_key:
+        from_header = (getattr(settings, 'DEFAULT_FROM_EMAIL', '') or '').strip()
+        if not from_header or 'noreply@sneakersquad.com' in from_header or '@gmail.com' in from_header.lower():
+            from_header = 'Sneaker Squad <onboarding@resend.dev>'
+        payload = json.dumps({
+            'from': from_header,
+            'to': [to_email],
+            'subject': subject,
+            'text': text_body,
+            'html': html_body,
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            'https://api.resend.com/emails',
+            data=payload,
+            headers={
+                'Authorization': f'Bearer {resend_key}',
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+            },
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= getattr(resp, 'status', 200) < 300:
+                    return True, ''
+                last_err = f"RESEND_HTTP_{getattr(resp, 'status', 'ERR')}"
+        except urllib.error.HTTPError as e:
+            err_body = ''
+            try:
+                err_body = e.read().decode('utf-8', errors='replace')[:250]
+            except Exception:
+                pass
+            logger.error(f"Resend API HTTP error {e.code}: {err_body}")
+            last_err = f"RESEND_HTTP_{e.code}"
+        except Exception as e:
+            logger.error(f"Resend API failed: {type(e).__name__}: {e}")
+            last_err = f"RESEND_{type(e).__name__}"
+
+    mj_key = (getattr(settings, 'MAILJET_API_KEY', '') or '').strip()
+    mj_secret = (getattr(settings, 'MAILJET_SECRET_KEY', '') or '').strip()
+    if mj_key and mj_secret:
+        sender_email = (getattr(settings, 'MAILJET_SENDER_EMAIL', '') or getattr(settings, 'EMAIL_HOST_USER', '')).strip()
+        if sender_email:
+            creds = base64.b64encode(f"{mj_key}:{mj_secret}".encode('utf-8')).decode('ascii')
+            payload = json.dumps({
+                'Messages': [{
+                    'From': {'Email': sender_email, 'Name': 'Sneaker Squad'},
+                    'To': [{'Email': to_email}],
+                    'Subject': subject,
+                    'TextPart': text_body,
+                    'HTMLPart': html_body,
+                }]
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                'https://api.mailjet.com/v3.1/send',
+                data=payload,
+                headers={
+                    'Authorization': f'Basic {creds}',
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                },
+                method='POST',
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    if 200 <= getattr(resp, 'status', 200) < 300:
+                        return True, ''
+                    last_err = f"MAILJET_HTTP_{getattr(resp, 'status', 'ERR')}"
+            except urllib.error.HTTPError as e:
+                logger.error(f"Mailjet API HTTP error {e.code}")
+                last_err = f"MAILJET_HTTP_{e.code}"
+            except Exception as e:
+                logger.error(f"Mailjet API failed: {type(e).__name__}: {e}")
+                last_err = f"MAILJET_{type(e).__name__}"
+        else:
+            last_err = 'MAILJET_SENDER_MISSING'
+
+    if last_err:
+        return False, last_err
+    return None, ''
 
 
 def _send_email_via_webhook(to_email, subject, text_body, html_body):
@@ -1001,36 +1092,44 @@ Team SNEAKER SQUAD 👟
         </html>
         """
         email_error_code = ''
-        webhook_sent, webhook_err = _send_email_via_webhook(target_email, subject, message, html_message)
-        if webhook_sent is True:
+        fast_sent, fast_err = _send_email_via_fast_api(target_email, subject, message, html_message)
+        if fast_sent is True:
             email_sent = True
         else:
-            if webhook_err:
-                email_error = webhook_err
-                email_error_code = webhook_err
-            backend_path = getattr(settings, 'EMAIL_BACKEND', '')
-            if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
-                logger.error("Email delivery failed: console.EmailBackend is disabled on Vercel/production without SMTP or EMAIL_WEBHOOK_URL.")
-                email_error_code = email_error_code or 'SMTP_ENV_MISSING'
-                email_sent = False
-            elif webhook_sent is False and os.environ.get('VERCEL'):
-                email_sent = False
+            if fast_err:
+                email_error = fast_err
+                email_error_code = fast_err
+            webhook_sent, webhook_err = _send_email_via_webhook(target_email, subject, message, html_message)
+            if webhook_sent is True:
+                email_sent = True
+                email_error_code = ''
             else:
-                try:
-                    send_mail(
-                        subject,
-                        message,
-                        settings.DEFAULT_FROM_EMAIL,
-                        [target_email],
-                        html_message=html_message,
-                        fail_silently=False,
-                    )
-                    email_sent = True
-                    email_error_code = ''
-                except Exception as e:
-                    logger.error(f"Failed to send password reset email for user {user.id}: {e}")
-                    email_error = email_error or str(e)
-                    email_error_code = email_error_code or type(e).__name__
+                if webhook_err:
+                    email_error = webhook_err
+                    email_error_code = webhook_err
+                backend_path = getattr(settings, 'EMAIL_BACKEND', '')
+                if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
+                    logger.error("Email delivery failed: console.EmailBackend is disabled on Vercel/production without SMTP, Resend/Mailjet, or EMAIL_WEBHOOK_URL.")
+                    email_error_code = email_error_code or 'SMTP_ENV_MISSING'
+                    email_sent = False
+                elif (fast_sent is False or webhook_sent is False) and os.environ.get('VERCEL'):
+                    email_sent = False
+                else:
+                    try:
+                        send_mail(
+                            subject,
+                            message,
+                            settings.DEFAULT_FROM_EMAIL,
+                            [target_email],
+                            html_message=html_message,
+                            fail_silently=False,
+                        )
+                        email_sent = True
+                        email_error_code = ''
+                    except Exception as e:
+                        logger.error(f"Failed to send password reset email for user {user.id}: {e}")
+                        email_error = email_error or str(e)
+                        email_error_code = email_error_code or type(e).__name__
 
     # Mask target email for user privacy (e.g. ch***13@gmail.com)
     masked_email = target_email or ''

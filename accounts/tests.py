@@ -318,6 +318,23 @@ class SneakerSquadFullStackTests(TestCase):
                     self.assertFalse(bad_hook.json()['email_sent'])
                     self.assertEqual(bad_hook.json()['error_code'], 'WEBHOOK_HTML_RESPONSE')
 
+        # Verify Resend fast transactional HTTPS API works cleanly when configured
+        resend_resp_mock = MagicMock()
+        resend_resp_mock.status = 200
+        resend_resp_mock.__enter__.return_value = resend_resp_mock
+        resend_resp_mock.__exit__.return_value = False
+        with self.settings(RESEND_API_KEY='re_test_key_only'):
+            with patch('accounts.views.urllib.request.urlopen', return_value=resend_resp_mock) as mock_resend:
+                fast_resp = self.client.post(
+                    '/accounts/api/forgot-password/',
+                    data=json.dumps({'identifier': self.other_user.email}),
+                    content_type='application/json',
+                )
+                self.assertEqual(fast_resp.status_code, 200)
+                self.assertTrue(fast_resp.json()['success'])
+                self.assertTrue(fast_resp.json()['email_sent'])
+                self.assertTrue(mock_resend.called)
+
     def test_wishlist_and_addresses(self):
         self.client.force_login(self.user)
         toggle_resp = self.client.post(
