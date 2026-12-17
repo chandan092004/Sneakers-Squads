@@ -266,6 +266,23 @@ class SneakerSquadFullStackTests(TestCase):
             self.assertFalse(fail_resp.json()['success'])
             self.assertFalse(fail_resp.json()['email_sent'])
 
+        # Verify HTTPS email API delivery (Brevo) succeeds cleanly when configured
+        mock_http_resp = MagicMock()
+        mock_http_resp.status = 201
+        mock_http_resp.__enter__.return_value = mock_http_resp
+        mock_http_resp.__exit__.return_value = False
+        with self.settings(BREVO_API_KEY='xkeysib-test-only', BREVO_SENDER_EMAIL='sender@example.com'):
+            with patch('accounts.views.urllib.request.urlopen', return_value=mock_http_resp) as mock_open:
+                brevo_resp = self.client.post(
+                    '/accounts/api/forgot-password/',
+                    data=json.dumps({'identifier': self.other_user.email}),
+                    content_type='application/json',
+                )
+                self.assertEqual(brevo_resp.status_code, 200)
+                self.assertTrue(brevo_resp.json()['success'])
+                self.assertTrue(brevo_resp.json()['email_sent'])
+                self.assertTrue(mock_open.called)
+
     def test_wishlist_and_addresses(self):
         self.client.force_login(self.user)
         toggle_resp = self.client.post(

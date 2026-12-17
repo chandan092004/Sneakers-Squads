@@ -6,6 +6,8 @@ import logging
 import secrets
 import hashlib
 import hmac
+import urllib.request
+import urllib.error
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse
 from django.contrib.auth import authenticate, login, logout
@@ -81,6 +83,95 @@ def _compute_otp_hash(user_id, otp_code, nonce):
     secret = (settings.SECRET_KEY or '').encode('utf-8')
     msg = f"{user_id}:{str(otp_code).strip()}:{nonce}".encode('utf-8')
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
+def _send_email_via_https_api(to_email, subject, text_body, html_body):
+    """
+    Sends transactional OTP email over HTTPS (port 443) via Brevo or Resend when
+    configured. Returns (True, '') on delivery, (False, err_code) on failure, or
+    (None, '') if no HTTPS email provider API key is configured.
+    """
+    brevo_key = (getattr(settings, 'BREVO_API_KEY', '') or '').strip()
+    if brevo_key:
+        sender_email = (getattr(settings, 'BREVO_SENDER_EMAIL', '') or getattr(settings, 'EMAIL_HOST_USER', '')).strip()
+        if not sender_email:
+            logger.error("BREVO_API_KEY is set but BREVO_SENDER_EMAIL / EMAIL_HOST_USER is missing.")
+            return False, 'BREVO_SENDER_MISSING'
+        sender_name = (getattr(settings, 'BREVO_SENDER_NAME', 'SNEAKER SQUAD') or 'SNEAKER SQUAD').strip()
+        payload = json.dumps({
+            'sender': {'name': sender_name, 'email': sender_email},
+            'to': [{'email': to_email}],
+            'subject': subject,
+            'textContent': text_body,
+            'htmlContent': html_body,
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            'https://api.brevo.com/v3/smtp/email',
+            data=payload,
+            headers={
+                'api-key': brevo_key,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+            },
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= getattr(resp, 'status', 200) < 300:
+                    return True, ''
+                return False, f"BREVO_HTTP_{getattr(resp, 'status', 'ERR')}"
+        except urllib.error.HTTPError as e:
+            err_body = ''
+            try:
+                err_body = e.read().decode('utf-8', errors='replace')[:300]
+            except Exception:
+                pass
+            logger.error(f"Brevo API HTTP error {e.code}: {err_body}")
+            return False, f"BREVO_HTTP_{e.code}"
+        except Exception as e:
+            logger.error(f"Brevo API request failed: {type(e).__name__}: {e}")
+            return False, f"BREVO_{type(e).__name__}"
+
+    resend_key = (getattr(settings, 'RESEND_API_KEY', '') or '').strip()
+    if resend_key:
+        from_header = (getattr(settings, 'DEFAULT_FROM_EMAIL', '') or '').strip()
+        if not from_header or 'noreply@sneakersquad.com' in from_header:
+            from_header = 'SNEAKER SQUAD <onboarding@resend.dev>'
+        payload = json.dumps({
+            'from': from_header,
+            'to': [to_email],
+            'subject': subject,
+            'text': text_body,
+            'html': html_body,
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            'https://api.resend.com/emails',
+            data=payload,
+            headers={
+                'Authorization': f'Bearer {resend_key}',
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+            },
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= getattr(resp, 'status', 200) < 300:
+                    return True, ''
+                return False, f"RESEND_HTTP_{getattr(resp, 'status', 'ERR')}"
+        except urllib.error.HTTPError as e:
+            err_body = ''
+            try:
+                err_body = e.read().decode('utf-8', errors='replace')[:300]
+            except Exception:
+                pass
+            logger.error(f"Resend API HTTP error {e.code}: {err_body}")
+            return False, f"RESEND_HTTP_{e.code}"
+        except Exception as e:
+            logger.error(f"Resend API request failed: {type(e).__name__}: {e}")
+            return False, f"RESEND_{type(e).__name__}"
+
+    return None, ''
 
 
 def generate_signed_otp_token(user, otp_code):
@@ -943,53 +1034,60 @@ Team SNEAKER SQUAD
         </html>
         """
         email_error_code = ''
-        backend_path = getattr(settings, 'EMAIL_BACKEND', '')
-        if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
-            logger.error("SMTP credentials (EMAIL_HOST_USER / EMAIL_HOST_PASSWORD) are not configured in this environment.")
-            email_error_code = 'SMTP_ENV_MISSING'
-            email_sent = False
+        api_sent, api_err = _send_email_via_https_api(target_email, subject, message, html_message)
+        if api_sent is True:
+            email_sent = True
         else:
-            def _send_with_connection(connection=None):
-                reply_to = [settings.EMAIL_HOST_USER] if getattr(settings, 'EMAIL_HOST_USER', '') else None
-                email_msg = EmailMultiAlternatives(
-                    subject=subject,
-                    body=message,
-                    from_email=settings.DEFAULT_FROM_EMAIL,
-                    to=[target_email],
-                    reply_to=reply_to,
-                    connection=connection,
-                )
-                email_msg.attach_alternative(html_message, "text/html")
-                return bool(email_msg.send(fail_silently=False))
-
-            try:
-                conn = get_connection(timeout=15, fail_silently=False)
-                email_sent = _send_with_connection(conn)
-            except Exception as e:
-                logger.error(f"Primary SMTP send failed for user {user.id}: {type(e).__name__}: {e}")
-                email_error_code = type(e).__name__
+            if api_err:
+                email_error_code = api_err
+            backend_path = getattr(settings, 'EMAIL_BACKEND', '')
+            if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
+                logger.error("SMTP credentials (EMAIL_HOST_USER / EMAIL_HOST_PASSWORD) are not configured in this environment.")
+                if not email_error_code:
+                    email_error_code = 'SMTP_ENV_MISSING'
                 email_sent = False
-                # Fallback to SSL port 465 if TLS port 587 failed on cloud/serverless network
-                if 'smtp.EmailBackend' in backend_path and getattr(settings, 'EMAIL_PORT', 587) == 587:
-                    try:
-                        ssl_conn = get_connection(
-                            backend='django.core.mail.backends.smtp.EmailBackend',
-                            host=getattr(settings, 'EMAIL_HOST', 'smtp.gmail.com'),
-                            port=465,
-                            username=settings.EMAIL_HOST_USER,
-                            password=settings.EMAIL_HOST_PASSWORD,
-                            use_tls=False,
-                            use_ssl=True,
-                            timeout=15,
-                            fail_silently=False,
-                        )
-                        email_sent = _send_with_connection(ssl_conn)
-                        if email_sent:
-                            email_error_code = ''
-                    except Exception as ssl_err:
-                        logger.error(f"SSL fallback SMTP send failed for user {user.id}: {type(ssl_err).__name__}: {ssl_err}")
-                        email_error_code = type(ssl_err).__name__
-                        email_sent = False
+            else:
+                def _send_with_connection(connection=None):
+                    reply_to = [settings.EMAIL_HOST_USER] if getattr(settings, 'EMAIL_HOST_USER', '') else None
+                    email_msg = EmailMultiAlternatives(
+                        subject=subject,
+                        body=message,
+                        from_email=settings.DEFAULT_FROM_EMAIL,
+                        to=[target_email],
+                        reply_to=reply_to,
+                        connection=connection,
+                    )
+                    email_msg.attach_alternative(html_message, "text/html")
+                    return bool(email_msg.send(fail_silently=False))
+
+                try:
+                    conn = get_connection(timeout=15, fail_silently=False)
+                    email_sent = _send_with_connection(conn)
+                except Exception as e:
+                    logger.error(f"Primary SMTP send failed for user {user.id}: {type(e).__name__}: {e}")
+                    email_error_code = email_error_code or type(e).__name__
+                    email_sent = False
+                    # Fallback to SSL port 465 if TLS port 587 failed on cloud/serverless network
+                    if 'smtp.EmailBackend' in backend_path and getattr(settings, 'EMAIL_PORT', 587) == 587:
+                        try:
+                            ssl_conn = get_connection(
+                                backend='django.core.mail.backends.smtp.EmailBackend',
+                                host=getattr(settings, 'EMAIL_HOST', 'smtp.gmail.com'),
+                                port=465,
+                                username=settings.EMAIL_HOST_USER,
+                                password=settings.EMAIL_HOST_PASSWORD,
+                                use_tls=False,
+                                use_ssl=True,
+                                timeout=15,
+                                fail_silently=False,
+                            )
+                            email_sent = _send_with_connection(ssl_conn)
+                            if email_sent:
+                                email_error_code = ''
+                        except Exception as ssl_err:
+                            logger.error(f"SSL fallback SMTP send failed for user {user.id}: {type(ssl_err).__name__}: {ssl_err}")
+                            email_error_code = email_error_code or type(ssl_err).__name__
+                            email_sent = False
 
     # Mask target email for user privacy (e.g. ch***13@gmail.com)
     masked_email = target_email or ''
