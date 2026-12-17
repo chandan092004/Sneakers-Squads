@@ -942,13 +942,14 @@ Team SNEAKER SQUAD
         </body>
         </html>
         """
+        email_error_code = ''
         backend_path = getattr(settings, 'EMAIL_BACKEND', '')
         if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
             logger.error("SMTP credentials (EMAIL_HOST_USER / EMAIL_HOST_PASSWORD) are not configured in this environment.")
+            email_error_code = 'SMTP_ENV_MISSING'
             email_sent = False
         else:
-            try:
-                conn = get_connection(timeout=15, fail_silently=False)
+            def _send_with_connection(connection=None):
                 reply_to = [settings.EMAIL_HOST_USER] if getattr(settings, 'EMAIL_HOST_USER', '') else None
                 email_msg = EmailMultiAlternatives(
                     subject=subject,
@@ -956,14 +957,39 @@ Team SNEAKER SQUAD
                     from_email=settings.DEFAULT_FROM_EMAIL,
                     to=[target_email],
                     reply_to=reply_to,
-                    connection=conn,
+                    connection=connection,
                 )
                 email_msg.attach_alternative(html_message, "text/html")
-                sent_count = email_msg.send(fail_silently=False)
-                email_sent = bool(sent_count)
+                return bool(email_msg.send(fail_silently=False))
+
+            try:
+                conn = get_connection(timeout=15, fail_silently=False)
+                email_sent = _send_with_connection(conn)
             except Exception as e:
-                logger.error(f"Failed to send password reset email for user {user.id}: {e}")
+                logger.error(f"Primary SMTP send failed for user {user.id}: {type(e).__name__}: {e}")
+                email_error_code = type(e).__name__
                 email_sent = False
+                # Fallback to SSL port 465 if TLS port 587 failed on cloud/serverless network
+                if 'smtp.EmailBackend' in backend_path and getattr(settings, 'EMAIL_PORT', 587) == 587:
+                    try:
+                        ssl_conn = get_connection(
+                            backend='django.core.mail.backends.smtp.EmailBackend',
+                            host=getattr(settings, 'EMAIL_HOST', 'smtp.gmail.com'),
+                            port=465,
+                            username=settings.EMAIL_HOST_USER,
+                            password=settings.EMAIL_HOST_PASSWORD,
+                            use_tls=False,
+                            use_ssl=True,
+                            timeout=15,
+                            fail_silently=False,
+                        )
+                        email_sent = _send_with_connection(ssl_conn)
+                        if email_sent:
+                            email_error_code = ''
+                    except Exception as ssl_err:
+                        logger.error(f"SSL fallback SMTP send failed for user {user.id}: {type(ssl_err).__name__}: {ssl_err}")
+                        email_error_code = type(ssl_err).__name__
+                        email_sent = False
 
     # Mask target email for user privacy (e.g. ch***13@gmail.com)
     masked_email = target_email or ''
@@ -978,6 +1004,7 @@ Team SNEAKER SQUAD
         return JsonResponse({
             'success': False,
             'email_sent': False,
+            'error_code': email_error_code or 'SMTP_ERROR',
             'masked_email': masked_email,
             'message': f'Could not deliver the OTP email to {masked_email} right now. Please try again in a moment or verify email server settings.'
         }, status=502)
