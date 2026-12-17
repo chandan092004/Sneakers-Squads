@@ -216,6 +216,8 @@ BREVO_API_KEY = os.environ.get('BREVO_API_KEY', '').strip().strip('"').strip("'"
 BREVO_SENDER_EMAIL = os.environ.get('BREVO_SENDER_EMAIL', '').strip().strip('"').strip("'") or EMAIL_HOST_USER
 BREVO_SENDER_NAME = os.environ.get('BREVO_SENDER_NAME', 'SNEAKER SQUAD').strip() or 'SNEAKER SQUAD'
 RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '').strip().strip('"').strip("'")
+EMAIL_WEBHOOK_URL = os.environ.get('EMAIL_WEBHOOK_URL', '').strip().strip('"').strip("'")
+EMAIL_WEBHOOK_SECRET = os.environ.get('EMAIL_WEBHOOK_SECRET', '').strip().strip('"').strip("'")
 DEFAULT_FROM_EMAIL = os.environ.get(
     'DEFAULT_FROM_EMAIL',
     f'SNEAKER SQUAD <{EMAIL_HOST_USER}>' if EMAIL_HOST_USER else 'SNEAKER SQUAD <noreply@sneakersquad.com>'

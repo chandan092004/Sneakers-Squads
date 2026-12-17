@@ -283,6 +283,24 @@ class SneakerSquadFullStackTests(TestCase):
                 self.assertTrue(brevo_resp.json()['email_sent'])
                 self.assertTrue(mock_open.called)
 
+        # Verify Google Apps Script / generic HTTPS email webhook delivery works cleanly
+        mock_webhook_resp = MagicMock()
+        mock_webhook_resp.status = 200
+        mock_webhook_resp.read.return_value = b'{"ok": true}'
+        mock_webhook_resp.__enter__.return_value = mock_webhook_resp
+        mock_webhook_resp.__exit__.return_value = False
+        with self.settings(EMAIL_WEBHOOK_URL='https://script.google.com/macros/s/demo/exec'):
+            with patch('accounts.views.urllib.request.urlopen', return_value=mock_webhook_resp) as mock_hook:
+                hook_resp = self.client.post(
+                    '/accounts/api/forgot-password/',
+                    data=json.dumps({'identifier': self.other_user.email}),
+                    content_type='application/json',
+                )
+                self.assertEqual(hook_resp.status_code, 200)
+                self.assertTrue(hook_resp.json()['success'])
+                self.assertTrue(hook_resp.json()['email_sent'])
+                self.assertTrue(mock_hook.called)
+
     def test_wishlist_and_addresses(self):
         self.client.force_login(self.user)
         toggle_resp = self.client.post(

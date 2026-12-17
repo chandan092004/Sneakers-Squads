@@ -87,10 +87,47 @@ def _compute_otp_hash(user_id, otp_code, nonce):
 
 def _send_email_via_https_api(to_email, subject, text_body, html_body):
     """
-    Sends transactional OTP email over HTTPS (port 443) via Brevo or Resend when
-    configured. Returns (True, '') on delivery, (False, err_code) on failure, or
-    (None, '') if no HTTPS email provider API key is configured.
+    Sends transactional OTP email over HTTPS (port 443) via Google Apps Script
+    webhook, Brevo, or Resend when configured. Returns (True, '') on delivery,
+    (False, err_code) on failure, or (None, '') if none is configured.
     """
+    webhook_url = (getattr(settings, 'EMAIL_WEBHOOK_URL', '') or '').strip()
+    if webhook_url:
+        payload_dict = {
+            'to': to_email,
+            'subject': subject,
+            'body': text_body,
+            'html': html_body,
+        }
+        webhook_secret = (getattr(settings, 'EMAIL_WEBHOOK_SECRET', '') or '').strip()
+        if webhook_secret:
+            payload_dict['secret'] = webhook_secret
+        req = urllib.request.Request(
+            webhook_url,
+            data=json.dumps(payload_dict).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'Accept': 'application/json'},
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp_text = resp.read().decode('utf-8', errors='replace')
+                if 200 <= getattr(resp, 'status', 200) < 300:
+                    try:
+                        parsed = json.loads(resp_text) if resp_text.strip().startswith('{') else {}
+                        if parsed.get('ok') is False or parsed.get('error'):
+                            logger.error(f"Email webhook returned error: {resp_text[:200]}")
+                            return False, 'WEBHOOK_REJECTED'
+                    except Exception:
+                        pass
+                    return True, ''
+                return False, f"WEBHOOK_HTTP_{getattr(resp, 'status', 'ERR')}"
+        except urllib.error.HTTPError as e:
+            logger.error(f"Email webhook HTTP error {e.code}")
+            return False, f"WEBHOOK_HTTP_{e.code}"
+        except Exception as e:
+            logger.error(f"Email webhook failed: {type(e).__name__}: {e}")
+            return False, f"WEBHOOK_{type(e).__name__}"
+
     brevo_key = (getattr(settings, 'BREVO_API_KEY', '') or '').strip()
     if brevo_key:
         sender_email = (getattr(settings, 'BREVO_SENDER_EMAIL', '') or getattr(settings, 'EMAIL_HOST_USER', '')).strip()
