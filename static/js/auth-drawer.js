@@ -394,6 +394,11 @@
 
 
   let authOtpCountdownTimer = null;
+  let recentOtpTokens = [];
+  function pushRecentOtpToken(tok) {
+    if (!tok) return;
+    recentOtpTokens = [tok].concat(recentOtpTokens.filter(t => t !== tok)).slice(0, 3);
+  }
   function startAuthOtpCountdown(seconds = 60) {
     if (authOtpCountdownTimer) clearInterval(authOtpCountdownTimer);
     let remaining = seconds;
@@ -469,6 +474,7 @@
           if (data.success) {
             if (data.token) {
               document.getElementById('otp-hidden-token').value = data.token;
+              pushRecentOtpToken(data.token);
             }
             showAlert(`<i class="fa-solid fa-paper-plane"></i> Fresh 6-digit OTP sent to your email (${data.masked_email || email})!`, true);
             startAuthOtpCountdown(60);
@@ -679,6 +685,8 @@
           if (data.success) {
             document.getElementById('otp-hidden-identifier').value = identifier;
             document.getElementById('otp-hidden-token').value = data.token || '';
+            recentOtpTokens = [];
+            pushRecentOtpToken(data.token);
             showView('otp');
 
             const otpInstr = document.getElementById('otp-instruction-text');
@@ -686,7 +694,7 @@
               otpInstr.innerHTML = `OTP sent to your email (<strong>${data.masked_email || identifier}</strong>).`;
             }
 
-            showAlert(`<i class="fa-solid fa-circle-check"></i> OTP sent to your email (${data.masked_email || identifier})! Valid for 10 minutes.`, true);
+            showAlert(`<i class="fa-solid fa-circle-check"></i> OTP sent to your email (${data.masked_email || identifier})! Valid for 15 minutes.`, true);
             startAuthOtpCountdown(60);
 
             setTimeout(() => {
@@ -716,7 +724,7 @@
         hideAlert();
         const identifier = document.getElementById('otp-hidden-identifier').value.trim();
         const token = document.getElementById('otp-hidden-token').value.trim();
-        const otp = document.getElementById('otp-code-input').value.trim();
+        const otp = document.getElementById('otp-code-input').value.replace(/\s+/g, '').trim();
         const submitBtn = document.getElementById('btn-submit-otp-verify');
 
         if (otp.length !== 6 || !/^\d{6}$/.test(otp)) {
@@ -735,7 +743,7 @@
               'Content-Type': 'application/json',
               'X-CSRFToken': getCookie('csrftoken')
             },
-            body: JSON.stringify({ email: identifier, identifier: identifier, token: token, otp: otp })
+            body: JSON.stringify({ email: identifier, identifier: identifier, token: token, backup_tokens: recentOtpTokens, otp: otp })
           });
           const data = await res.json();
           if (data.success) {

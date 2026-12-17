@@ -4,7 +4,7 @@
  * and preserves live dynamic user authentication state on mobile.
  */
 
-const CACHE_NAME = 'sneaker-squad-pwa-v8.0';
+const CACHE_NAME = 'sneaker-squad-pwa-v9.0';
 const STATIC_ASSETS = [
   '/static/css/style.css',
   '/static/css/landing.css',

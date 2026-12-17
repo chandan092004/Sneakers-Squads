@@ -23,6 +23,7 @@ from decimal import Decimal
 from django.core.mail import send_mail
 from django.conf import settings
 from .middleware import generate_permanent_token, verify_permanent_token, generate_admin_token, verify_admin_token, PERMANENT_AUTH_MAX_AGE
+from django.utils import timezone
 import time
 from django.core import signing
 
@@ -167,7 +168,7 @@ def generate_email_reset_link_token(user):
     return signing.dumps(payload, salt=RESET_EMAIL_LINK_SALT)
 
 
-def verify_signed_otp_token(token_str, otp_entered, max_minutes=10):
+def verify_signed_otp_token(token_str, otp_entered, max_minutes=15):
     if not token_str or not isinstance(token_str, str):
         return None
     try:
@@ -964,7 +965,8 @@ def api_forgot_password(request):
     email_sent = False
     email_error = None
     if target_email:
-        subject = "SNEAKER SQUAD - Reset Your Password & OTP"
+        email_tag = timezone.now().strftime('%H:%M:%S UTC')
+        subject = f"Sneaker Squad - Reset Password OTP [{email_tag}]"
         message = f"""
 Hi {user_display},
 
@@ -973,6 +975,7 @@ Your Sneaker Squad 6-digit Verification Code is: {otp_code}
 Or click the link below to set a new password:
 {reset_url}
 
+This OTP is valid for 15 minutes.
 Keep Dropping Heat,
 Team SNEAKER SQUAD 👟
 """
@@ -992,7 +995,7 @@ Team SNEAKER SQUAD 👟
             <div style="margin:20px 0;">
               <a href="{reset_url}" style="background:#ff5a1f; color:#ffffff; padding:12px 26px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:14px; display:inline-block;">👉 Open Password Reset Page</a>
             </div>
-            <p style="color:#64748b; font-size:12px; margin-top:20px; line-height: 1.4;">This OTP code is valid for 10 minutes. If you did not request this, please disregard this email.</p>
+            <p style="color:#64748b; font-size:12px; margin-top:20px; line-height: 1.4;">This OTP code is valid for 15 minutes. If you did not request this, please disregard this email.</p>
           </div>
         </body>
         </html>
@@ -1067,14 +1070,17 @@ def api_verify_otp(request):
     Step 2: Validates the 6-digit OTP code before displaying new password form
     """
     data = get_request_data(request)
-    otp_code = data.get('otp', data.get('otp_code', '')).strip()
-    token_str = data.get('token', '').strip()
-    identifier = data.get('identifier', data.get('email', '')).strip()
+    otp_code = re.sub(r'\s+', '', str(data.get('otp', data.get('otp_code', '')) or ''))
+    token_str = str(data.get('token', '') or '').strip()
+    backup_tokens = data.get('backup_tokens', [])
+    if not isinstance(backup_tokens, list):
+        backup_tokens = []
+    identifier = str(data.get('identifier', data.get('email', '')) or '').strip()
 
     if not otp_code or len(otp_code) != 6 or not otp_code.isdigit():
         return JsonResponse({'success': False, 'message': 'Please enter the 6-digit OTP code.'}, status=400)
 
-    if not token_str and not identifier:
+    if not token_str and not backup_tokens and not identifier:
         return JsonResponse({'success': False, 'message': 'Session token or email identifier is required.'}, status=400)
 
     client_ip = get_client_ip(request)
@@ -1082,8 +1088,18 @@ def api_verify_otp(request):
     if cache.get(attempt_key, 0) >= 5:
         return JsonResponse({'success': False, 'message': 'Too many invalid OTP attempts. Please request a new OTP.'}, status=429)
 
-    # 1. Stateless cryptographic token verification (100% resilient across serverless instances)
-    verified_user = verify_signed_otp_token(token_str, otp_code, max_minutes=10)
+    # 1. Stateless cryptographic token verification (checks current + up to 3 recent tokens from Resend)
+    candidate_tokens = []
+    for tok in [token_str] + backup_tokens[:3]:
+        if isinstance(tok, str) and tok.strip() and tok.strip() not in candidate_tokens:
+            candidate_tokens.append(tok.strip())
+
+    verified_user = None
+    for cand_tok in candidate_tokens:
+        verified_user = verify_signed_otp_token(cand_tok, otp_code, max_minutes=15)
+        if verified_user:
+            break
+
     if verified_user:
         try:
             cache.delete(attempt_key)
@@ -1110,14 +1126,14 @@ def api_verify_otp(request):
         if user:
             token_obj = PasswordResetToken.objects.filter(user=user, is_used=False).order_by('-created_at').first()
 
-    if not token_obj or not token_obj.is_valid(max_minutes=10) or token_obj.otp_code != otp_code:
+    if not token_obj or not token_obj.is_valid(max_minutes=15) or token_obj.otp_code != otp_code:
         if token_obj and not token_obj.is_used:
             token_obj.attempts = (token_obj.attempts or 0) + 1
             if token_obj.attempts >= 5:
                 token_obj.is_used = True
             token_obj.save(update_fields=['attempts', 'is_used'])
         is_rate_limited(attempt_key, 5, 600)
-        return JsonResponse({'success': False, 'message': 'Invalid or expired OTP code (valid for 10 minutes). Please check your email or click Resend OTP.'}, status=400)
+        return JsonResponse({'success': False, 'message': 'Invalid or expired OTP code (valid for 15 minutes). Please check your email or click Resend OTP.'}, status=400)
 
     try:
         cache.delete(attempt_key)
@@ -1974,7 +1990,7 @@ def reset_password_page_view(request, token):
     else:
         # Also support signed email reset link tokens cleanly (separate salt from OTP challenge token)
         try:
-            payload = signing.loads(token, salt=RESET_EMAIL_LINK_SALT, max_age=600)
+            payload = signing.loads(token, salt=RESET_EMAIL_LINK_SALT, max_age=900)
             uid = payload.get('user_id')
             user_obj = User.objects.filter(id=uid, is_active=True).first() if uid else None
             if user_obj:

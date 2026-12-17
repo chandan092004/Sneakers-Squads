@@ -237,6 +237,24 @@ class SneakerSquadFullStackTests(TestCase):
         )
         self.assertEqual(unscoped_resp.status_code, 400)
 
+        # Delayed OTP resilience: if user clicked Resend OTP (issuing token_2), OTP #1 still verifies via backup_tokens
+        resend_resp = self.client.post(
+            '/accounts/api/forgot-password/',
+            data=json.dumps({'identifier': self.user.email}),
+            content_type='application/json',
+        )
+        self.assertEqual(resend_resp.status_code, 200)
+        verify_delayed = self.client.post(
+            '/accounts/api/verify-otp/',
+            data=json.dumps({
+                'otp': token_obj.otp_code,
+                'token': resend_resp.json()['token'],
+                'backup_tokens': [resend_resp.json()['token'], req_resp.json()['token']],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(verify_delayed.status_code, 200)
+
         # Valid OTP verification & password reset succeeds
         verify_resp = self.client.post(
             '/accounts/api/verify-otp/',

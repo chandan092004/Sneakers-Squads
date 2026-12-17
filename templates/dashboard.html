@@ -1251,6 +1251,11 @@
     }
 
     // Step 1: Send OTP
+    let dashRecentOtpTokens = [];
+    function pushDashOtpToken(tok) {
+      if (!tok) return;
+      dashRecentOtpTokens = [tok].concat(dashRecentOtpTokens.filter(t => t !== tok)).slice(0, 3);
+    }
     async function triggerDashboardOtp(isResend = false) {
       const emailInput = document.getElementById('dash-otp-email-input');
       const userEmail = emailInput ? emailInput.value.trim() : '';
@@ -1278,6 +1283,8 @@
         const data = await res.json();
         if (data.success) {
           document.getElementById('dash-otp-token').value = data.token || '';
+          if (!isResend) dashRecentOtpTokens = [];
+          pushDashOtpToken(data.token);
           const targetEl = document.getElementById('dash-otp-target-email');
           if (targetEl) targetEl.textContent = data.masked_email || userEmail;
           
@@ -1333,7 +1340,7 @@
     const btnVerifyOtp = document.getElementById('btn-dash-verify-otp');
     if (btnVerifyOtp) {
       btnVerifyOtp.onclick = async () => {
-        const otpCode = document.getElementById('dash-otp-code-input').value.trim();
+        const otpCode = document.getElementById('dash-otp-code-input').value.replace(/\s+/g, '').trim();
         const token = document.getElementById('dash-otp-token').value.trim();
         const email = document.getElementById('dash-otp-email-input').value.trim();
 
@@ -1353,7 +1360,7 @@
               'Content-Type': 'application/json',
               'X-CSRFToken': getCookie('csrftoken') || ''
             },
-            body: JSON.stringify({ email: email, token: token, otp: otpCode })
+            body: JSON.stringify({ email: email, token: token, backup_tokens: dashRecentOtpTokens, otp: otpCode })
           });
           const data = await res.json();
           if (data.success) {
