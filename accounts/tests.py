@@ -255,17 +255,50 @@ class SneakerSquadFullStackTests(TestCase):
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password('NewStrongPass9'))
 
-        # Verify SMTP failure returns 200 with email_sent=False and email_error (restored original flow)
+        # Verify SMTP failure returns 502 with email_sent=False
         with patch('accounts.views.send_mail', side_effect=OSError('SMTP unreachable')):
             fail_resp = self.client.post(
                 '/accounts/api/forgot-password/',
                 data=json.dumps({'identifier': self.other_user.email}),
                 content_type='application/json',
             )
-            self.assertEqual(fail_resp.status_code, 200)
-            self.assertTrue(fail_resp.json()['success'])
+            self.assertEqual(fail_resp.status_code, 502)
+            self.assertFalse(fail_resp.json()['success'])
             self.assertFalse(fail_resp.json()['email_sent'])
-            self.assertIn('email_error', fail_resp.json())
+
+        # Verify Google Apps Script webhook works cleanly and rejects HTML responses
+        mock_webhook_resp = MagicMock()
+        mock_webhook_resp.status = 200
+        mock_webhook_resp.read.return_value = b'{"ok": true}'
+        mock_webhook_resp.__enter__.return_value = mock_webhook_resp
+        mock_webhook_resp.__exit__.return_value = False
+        with self.settings(EMAIL_WEBHOOK_URL='https://script.google.com/macros/s/demo/exec'):
+            with patch('accounts.views.urllib.request.urlopen', return_value=mock_webhook_resp) as mock_hook:
+                hook_resp = self.client.post(
+                    '/accounts/api/forgot-password/',
+                    data=json.dumps({'identifier': self.other_user.email}),
+                    content_type='application/json',
+                )
+                self.assertEqual(hook_resp.status_code, 200)
+                self.assertTrue(hook_resp.json()['success'])
+                self.assertTrue(hook_resp.json()['email_sent'])
+                self.assertTrue(mock_hook.called)
+
+            html_webhook_resp = MagicMock()
+            html_webhook_resp.status = 200
+            html_webhook_resp.read.return_value = b'<!DOCTYPE html><html>Sign in</html>'
+            html_webhook_resp.__enter__.return_value = html_webhook_resp
+            html_webhook_resp.__exit__.return_value = False
+            with self.settings(EMAIL_BACKEND='django.core.mail.backends.console.EmailBackend', DEBUG=False):
+                with patch('accounts.views.urllib.request.urlopen', return_value=html_webhook_resp):
+                    bad_hook = self.client.post(
+                        '/accounts/api/forgot-password/',
+                        data=json.dumps({'identifier': self.other_user.email}),
+                        content_type='application/json',
+                    )
+                    self.assertEqual(bad_hook.status_code, 502)
+                    self.assertFalse(bad_hook.json()['email_sent'])
+                    self.assertEqual(bad_hook.json()['error_code'], 'WEBHOOK_HTML_RESPONSE')
 
     def test_wishlist_and_addresses(self):
         self.client.force_login(self.user)

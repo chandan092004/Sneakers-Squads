@@ -6,6 +6,8 @@ import logging
 import secrets
 import hashlib
 import hmac
+import urllib.request
+import urllib.error
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse, HttpResponse
 from django.contrib.auth import authenticate, login, logout
@@ -75,6 +77,64 @@ def is_rate_limited(bucket_key, limit, window_seconds):
 RESET_OTP_SALT = 'squad_otp_reset_salt_v3'
 RESET_VERIFIED_SALT = 'squad_otp_verified_salt_v3'
 RESET_EMAIL_LINK_SALT = 'squad_email_link_salt_v1'
+
+
+def _send_email_via_webhook(to_email, subject, text_body, html_body):
+    """
+    Sends transactional OTP email over HTTPS (port 443) via Google Apps Script
+    webhook when EMAIL_WEBHOOK_URL is configured. Returns (True, '') on valid
+    {"ok": true} JSON confirmation, (False, err_code) on failure, or (None, '')
+    if EMAIL_WEBHOOK_URL is unset.
+    """
+    webhook_url = (getattr(settings, 'EMAIL_WEBHOOK_URL', '') or '').strip()
+    if not webhook_url:
+        return None, ''
+
+    payload_dict = {
+        'to': to_email,
+        'subject': subject,
+        'body': text_body,
+        'html': html_body,
+    }
+    webhook_secret = (getattr(settings, 'EMAIL_WEBHOOK_SECRET', '') or '').strip()
+    if webhook_secret:
+        payload_dict['secret'] = webhook_secret
+
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload_dict).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'Accept': 'application/json'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp_text = resp.read().decode('utf-8', errors='replace')
+            status_code = getattr(resp, 'status', 200)
+            if 200 <= status_code < 300:
+                stripped = resp_text.strip()
+                lower_head = stripped[:200].lower()
+                if lower_head.startswith('<!doctype') or lower_head.startswith('<html'):
+                    logger.error(f"Email webhook returned HTML instead of JSON: {stripped[:180]}")
+                    return False, 'WEBHOOK_HTML_RESPONSE'
+                if stripped.startswith('{'):
+                    try:
+                        parsed = json.loads(stripped)
+                    except Exception:
+                        logger.error(f"Email webhook returned invalid JSON: {stripped[:180]}")
+                        return False, 'WEBHOOK_INVALID_JSON'
+                    if parsed.get('ok') is True:
+                        return True, ''
+                    logger.error(f"Email webhook rejected request: {stripped[:200]}")
+                    return False, 'WEBHOOK_REJECTED'
+                logger.error(f"Email webhook returned unexpected non-JSON response: {stripped[:180]}")
+                return False, 'WEBHOOK_UNEXPECTED_RESPONSE'
+            return False, f"WEBHOOK_HTTP_{status_code}"
+    except urllib.error.HTTPError as e:
+        logger.error(f"Email webhook HTTP error {e.code}")
+        return False, f"WEBHOOK_HTTP_{e.code}"
+    except Exception as e:
+        logger.error(f"Email webhook failed: {type(e).__name__}: {e}")
+        return False, f"WEBHOOK_{type(e).__name__}"
 
 
 def _compute_otp_hash(user_id, otp_code, nonce):
@@ -937,19 +997,37 @@ Team SNEAKER SQUAD 👟
         </body>
         </html>
         """
-        try:
-            send_mail(
-                subject,
-                message,
-                settings.DEFAULT_FROM_EMAIL,
-                [target_email],
-                html_message=html_message,
-                fail_silently=False,
-            )
+        email_error_code = ''
+        webhook_sent, webhook_err = _send_email_via_webhook(target_email, subject, message, html_message)
+        if webhook_sent is True:
             email_sent = True
-        except Exception as e:
-            logger.error(f"Failed to send password reset email for user {user.id}: {e}")
-            email_error = str(e)
+        else:
+            if webhook_err:
+                email_error = webhook_err
+                email_error_code = webhook_err
+            backend_path = getattr(settings, 'EMAIL_BACKEND', '')
+            if 'console.EmailBackend' in backend_path and (not settings.DEBUG or os.environ.get('VERCEL')):
+                logger.error("Email delivery failed: console.EmailBackend is disabled on Vercel/production without SMTP or EMAIL_WEBHOOK_URL.")
+                email_error_code = email_error_code or 'SMTP_ENV_MISSING'
+                email_sent = False
+            elif webhook_sent is False and os.environ.get('VERCEL'):
+                email_sent = False
+            else:
+                try:
+                    send_mail(
+                        subject,
+                        message,
+                        settings.DEFAULT_FROM_EMAIL,
+                        [target_email],
+                        html_message=html_message,
+                        fail_silently=False,
+                    )
+                    email_sent = True
+                    email_error_code = ''
+                except Exception as e:
+                    logger.error(f"Failed to send password reset email for user {user.id}: {e}")
+                    email_error = email_error or str(e)
+                    email_error_code = email_error_code or type(e).__name__
 
     # Mask target email for user privacy (e.g. ch***13@gmail.com)
     masked_email = target_email or ''
@@ -960,18 +1038,25 @@ Team SNEAKER SQUAD 👟
         else:
             masked_email = f"{u_part[:1]}***@{d_part}"
 
+    if not email_sent:
+        return JsonResponse({
+            'success': False,
+            'email_sent': False,
+            'error_code': email_error_code or 'EMAIL_DELIVERY_FAILED',
+            'email_error': email_error or 'Unable to deliver OTP email right now.',
+            'masked_email': masked_email,
+            'message': f'Could not deliver the OTP email to {masked_email} right now. Please try again in a moment.'
+        }, status=502)
+
     resp_payload = {
         'success': True,
-        'message': f'6-Digit OTP code has been sent to your Gmail ({masked_email})!' if email_sent else f'Password reset initiated. Please check your Gmail ({masked_email}).',
+        'message': f'6-Digit OTP code has been sent to your Gmail ({masked_email})! (Also check Spam/Promotions if not in Primary)',
         'identifier': identifier,
         'token': signed_token,
         'user_name': user_display,
-        'email_sent': email_sent,
+        'email_sent': True,
         'masked_email': masked_email,
     }
-
-    if not email_sent and email_error:
-        resp_payload['email_error'] = email_error
 
     return JsonResponse(resp_payload)
 

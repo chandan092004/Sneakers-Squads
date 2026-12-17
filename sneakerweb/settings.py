@@ -210,8 +210,10 @@ MEDIA_ROOT = BASE_DIR / 'media'
 EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
 EMAIL_PORT = int(os.environ.get('EMAIL_PORT', 587))
 EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() in ('true', '1', 'yes')
-EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '').strip()
-EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '').strip().replace(' ', '')
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '').strip().strip('"').strip("'")
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '').strip().strip('"').strip("'").replace(' ', '')
+EMAIL_WEBHOOK_URL = os.environ.get('EMAIL_WEBHOOK_URL', '').strip().strip('"').strip("'")
+EMAIL_WEBHOOK_SECRET = os.environ.get('EMAIL_WEBHOOK_SECRET', '').strip().strip('"').strip("'")
 DEFAULT_FROM_EMAIL = os.environ.get(
     'DEFAULT_FROM_EMAIL',
     f'SNEAKER SQUAD <{EMAIL_HOST_USER}>' if EMAIL_HOST_USER else 'SNEAKER SQUAD <noreply@sneakersquad.com>'
